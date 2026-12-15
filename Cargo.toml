@@ -1,0 +1,21 @@
+[package]
+name = "cert2csv"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+csv = "1.4.0"
+eframe = "0.38.0"
+egui_extras = "0.38.0"
+regex = "1.13.2"
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+walkdir = "3.1.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,50 @@
+# Field rules for cert2csv.
+# Each [[field]] becomes a CSV column. Patterns are tried in order;
+# the first capture group (...) is the value. Matching is case-insensitive
+# and multi-line (^ and $ match line starts/ends).
+#
+# Tip: run once with --dump-text, look at the .txt files in ocr_text/,
+# then adjust these patterns to match your certificates' wording.
+
+[[field]]
+name = "recipient_name"
+patterns = [
+  '(?:certify|certifies)\s+that\s*\n?\s*([A-Z][A-Za-z .\x27-]{2,60})$',
+  '(?:awarded|presented)\s+to\s*:?\s*\n?\s*([A-Z][A-Za-z .\x27-]{2,60})$',
+  '^\s*name\s*:\s*(.+)$',
+]
+
+[[field]]
+name = "certificate_number"
+patterns = [
+  '(?:certificate|cert\.?)\s*(?:no\.?|number|#|id)\s*:?\s*([A-Z0-9][A-Z0-9/-]{2,})',
+  '(?:serial|reg(?:istration)?)\s*(?:no\.?|number)\s*:?\s*([A-Z0-9][A-Z0-9/-]{2,})',
+]
+
+[[field]]
+name = "issue_date"
+patterns = [
+  '(?:date\s+of\s+issue|issue\s+date|issued\s+on|dated?)\s*:?\s*([0-9]{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+,?\s+[0-9]{4})',
+  '(?:date\s+of\s+issue|issue\s+date|issued\s+on|dated?)\s*:?\s*([0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{2,4})',
+  '(?:date\s+of\s+issue|issue\s+date|issued\s+on|dated?)\s*:?\s*([A-Za-z]+\s+[0-9]{1,2},?\s+[0-9]{4})',
+]
+
+[[field]]
+name = "course_or_title"
+patterns = [
+  'completed\s+(?:the\s+)?(?:course|programme|program|training)(?:\s+in)?\s*:?\s*\n?\s*(.+)$',
+  '(?:course|programme|program)\s*(?:title)?\s*:\s*(.+)$',
+]
+
+[[field]]
+name = "grade"
+patterns = [
+  '(?:grade|result|classification)\s*:?\s*([A-Za-z0-9+ ]{1,30})$',
+]
+
+[[field]]
+name = "issuer"
+patterns = [
+  # First non-blank line is usually the issuing body's name
+  '\A\s*(.+)$',
+]

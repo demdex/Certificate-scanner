@@ -1,0 +1,24 @@
+# Builds the portable Windows app in the cloud — no Rust needed on your PC.
+# Push this project to a GitHub repo, then: Actions tab -> "Build portable app" -> Run workflow.
+# When it finishes, download "CertificateScanner-windows-x64" from the run's Artifacts.
+name: Build portable app
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build portable folder
+        shell: pwsh
+        run: ./scripts/make-portable.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CertificateScanner-windows-x64
+          path: dist/CertificateScanner
