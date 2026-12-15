@@ -18,6 +18,9 @@ jobs:
       - name: Build portable folder
         shell: pwsh
         run: ./scripts/make-portable.ps1
+      - name: Test portable folder (OCR a test image)
+        shell: pwsh
+        run: ./scripts/smoke-test.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: CertificateScanner-windows-x64

@@ -32,6 +32,16 @@ Copy-Item (Join-Path $tools "bin\lit.exe") $engine
 # Any DLLs the engine needs that were built alongside it
 Get-ChildItem (Join-Path $tools "bin") -Filter *.dll -ErrorAction SilentlyContinue | Copy-Item -Destination $engine
 
+# pdfium.dll: the PDF/image renderer the engine loads at runtime.
+# The build downloads it to %LOCALAPPDATA%\pdfium-rs; it must travel with the engine.
+$pdfiumRoots = @("$env:LOCALAPPDATA\pdfium-rs", "$env:USERPROFILE\.cache\pdfium-rs", $env:XDG_CACHE_HOME) |
+    Where-Object { $_ -and (Test-Path $_) }
+$pdfium = $pdfiumRoots | ForEach-Object { Get-ChildItem $_ -Recurse -Filter pdfium.dll -ErrorAction SilentlyContinue } |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $pdfium) { throw "pdfium.dll not found after building LiteParse (looked in: $($pdfiumRoots -join ', '))" }
+Write-Host "     pdfium.dll from $($pdfium.FullName)"
+Copy-Item $pdfium.FullName $engine
+
 Write-Host "3/4  Downloading OCRia-nano-1.5 models + ONNX Runtime into the portable folder..." -ForegroundColor Cyan
 $env:LITEPARSE_MODEL_DIR = $models
 & (Join-Path $engine "lit.exe") models pull ocria-nano

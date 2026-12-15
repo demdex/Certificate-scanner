@@ -147,6 +147,12 @@ impl Engine {
         if let Some(o) = &self.ort_lib {
             cmd.env("ORT_DYLIB_PATH", o);
         }
+        // pdfium.dll / libpdfium sits next to the bundled lit executable
+        if self.portable {
+            if let Some(dir) = self.lit.parent() {
+                cmd.env("PDFIUM_LIB_PATH", dir);
+            }
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
