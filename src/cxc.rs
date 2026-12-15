@@ -371,7 +371,7 @@ fn read_header(lines: &[String], c: &mut Certificate) {
 
     c.candidate_name = find_name(lines);
 
-    // UCN: 11 digits starting with a year, e.g. "UCN: 20160046870" (newer certificates)
+    // UCN: 11 digits starting with a year, e.g. "UCN: 20160012345" (newer certificates)
     for l in lines.iter().take(15) {
         if let Some(m) = UCN_RE.captures(l) {
             let year: i32 = m[1][..4].parse().unwrap_or(0);

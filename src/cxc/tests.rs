@@ -165,7 +165,7 @@ fn csec_2016_layout_with_ucn() {
 
 #[test]
 fn name_found_wherever_ocr_puts_it() {
-    let date = "Date of Birth 19 SEPTEMBER, 1999     Registration Number 1001099999\n";
+    let date = "Date of Birth 3 MARCH, 2000     Registration Number 1001099999\n";
     for top in [
         // own line under the heading
         "UCN: 20160099999   This is to certify that\n   ANNA MARIE DOE\n",
