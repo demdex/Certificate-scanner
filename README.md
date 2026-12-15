@@ -73,11 +73,13 @@ From the top of the slip it reads:
 
 - **exam:** CSEC or CAPE
 - **candidate_name**
-- **candidate_code:** for example `ABCD12345678`
+- **candidate_code:** for example `ABCD12345678` (older certificates)
+- **ucn:** the Unique Candidate Number, 11 digits starting with the year, e.g. `20160012345` (newer certificates)
 - **date_of_birth:** written as `YYYY-MM-DD`
 - **registration_number**
 - **sitting and exam_year:** for example `JUNE 2011` and `2011`
 - **certificate_serial:** the `1C…` number at the bottom
+- **subjects_expected and subjects_found:** the count printed on the slip and the count read (a Double Award counts as two). Both layouts include them.
 
 From the subject table it reads every row:
 

@@ -45,6 +45,8 @@ pub struct Certificate {
     pub exam: Exam,
     pub candidate_name: String,
     pub candidate_code: String,
+    /// Unique Candidate Number: 11 digits starting with the year (newer certificates only)
+    pub ucn: String,
     /// ISO date (YYYY-MM-DD) when it could be read cleanly, else as printed
     pub date_of_birth: String,
     pub registration_number: String,
@@ -141,12 +143,12 @@ pub enum Layout {
 pub fn header(layout: Layout) -> Vec<String> {
     let cols: &[&str] = match layout {
         Layout::PerSubject => &[
-            "exam", "candidate_name", "candidate_code", "date_of_birth", "registration_number",
-            "sitting", "exam_year", "subject", "level", "grade", "grade_num", "profile",
-            "certificate_serial", "status",
+            "exam", "candidate_name", "ucn", "candidate_code", "date_of_birth", "registration_number",
+            "sitting", "exam_year", "subjects_expected", "subjects_found", "subject", "level", "grade",
+            "grade_num", "profile", "certificate_serial", "status",
         ],
         Layout::PerCertificate => &[
-            "exam", "candidate_name", "candidate_code", "date_of_birth", "registration_number",
+            "exam", "candidate_name", "ucn", "candidate_code", "date_of_birth", "registration_number",
             "sitting", "exam_year", "subjects_expected", "subjects_found", "passes", "subjects",
             "certificate_serial", "status",
         ],
@@ -161,6 +163,7 @@ pub fn rows(c: &Certificate, layout: Layout) -> Vec<Vec<String>> {
         vec![
             c.exam.label().to_string(),
             c.candidate_name.clone(),
+            c.ucn.clone(),
             c.candidate_code.clone(),
             c.date_of_birth.clone(),
             c.registration_number.clone(),
@@ -170,6 +173,15 @@ pub fn rows(c: &Certificate, layout: Layout) -> Vec<Vec<String>> {
     };
     match layout {
         Layout::PerSubject => {
+            let counts = [
+                c.subjects_expected.map(|n| n.to_string()).unwrap_or_default(),
+                c.subject_count().to_string(),
+            ];
+            let base = || {
+                let mut r = base();
+                r.extend(counts.iter().cloned());
+                r
+            };
             if c.subjects.is_empty() {
                 let mut r = base();
                 r.extend(std::iter::repeat_n(String::new(), 5));
@@ -256,6 +268,7 @@ fn normalise_line(l: &str) -> String {
 }
 
 static CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-Z]{4})([0-9OIL]{8})\b").unwrap());
+static UCN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[^0-9])(20\d{9})(?:[^0-9]|$)").unwrap());
 static DATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d{1,2})\s+([A-Za-z]{3,10})\s*[,.]?\s*((?:19|20)\d{2})").unwrap());
 static REG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d{8,12})\b").unwrap());
@@ -290,6 +303,62 @@ fn month_num(word: &str) -> Option<usize> {
     if best_d <= allowed { best } else { None }
 }
 
+/// Words printed around the name that are never part of it.
+const NOT_NAME: &[&str] = &[
+    "THIS", "IS", "TO", "CERTIFY", "THAT", "UCN", "CARIBBEAN", "EXAMINATIONS", "COUNCIL", "SECONDARY",
+    "EDUCATION", "CERTIFICATE", "ADVANCED", "PROFICIENCY", "DATE", "OF", "BIRTH",
+];
+
+/// The candidate's name: capitals between "This is to certify that" and "Date of Birth".
+/// The name is usually on its own line under "certify that", but OCR can merge it
+/// with that line or with the UCN/candidate code, or misread the script heading.
+fn find_name(lines: &[String]) -> String {
+    let dob = lines.iter().position(|l| {
+        let u = l.to_uppercase();
+        u.contains("BIRTH") || u.contains("DATE OF") || DATE_RE.is_match(l) && u.contains("REGISTRATION")
+    });
+    let Some(dob) = dob else { return String::new() };
+    let certify = lines[..dob].iter().rposition(|l| {
+        let low = l.to_lowercase();
+        low.contains("certify") || low.contains("this is to") || low.contains("certif")
+    });
+    // Look from the line above "Date of Birth" upwards, as far as the certify line
+    // (or 3 lines if that heading wasn't read)
+    let top = certify.unwrap_or(dob.saturating_sub(3));
+    for l in lines[top..dob].iter().rev() {
+        // Text after "certify that" when the name shares that line
+        let low = l.to_lowercase();
+        let text = match low.rfind("that") {
+            Some(i) if low.contains("certify") || low.contains("this is") => &l[i + 4..],
+            _ => l.as_str(),
+        };
+        let mut best: Vec<&str> = Vec::new();
+        let mut run: Vec<&str> = Vec::new();
+        for w in text.split_whitespace() {
+            let core = w.trim_matches(|c: char| !c.is_ascii_alphabetic());
+            let is_name_word = core.len() >= 2
+                && w.chars().all(|c| c.is_ascii_uppercase() || "-'.,".contains(c))
+                && !NOT_NAME.contains(&core)
+                && !CODE_RE.is_match(w);
+            if is_name_word {
+                run.push(w.trim_matches(|c: char| c == ',' || c == '.'));
+            } else {
+                if run.len() > best.len() {
+                    best = std::mem::take(&mut run);
+                }
+                run.clear();
+            }
+        }
+        if run.len() > best.len() {
+            best = run;
+        }
+        if best.len() >= 2 || (best.len() == 1 && best[0].len() >= 4) {
+            return best.join(" ");
+        }
+    }
+    String::new()
+}
+
 fn read_header(lines: &[String], c: &mut Certificate) {
     // Candidate code, e.g. ABCD12345678 (top left)
     for l in lines.iter().take(15) {
@@ -300,20 +369,14 @@ fn read_header(lines: &[String], c: &mut Certificate) {
         }
     }
 
-    // Name: first line of capitals after "This is to certify that"
-    if let Some(i) = lines.iter().position(|l| l.to_lowercase().contains("certify")) {
-        for l in lines.iter().skip(i + 1).take(3) {
-            let lower = l.to_lowercase();
-            if lower.contains("birth") || lower.contains("registration") {
-                break;
-            }
-            let words: Vec<&str> = l
-                .split_whitespace()
-                .filter(|w| !CODE_RE.is_match(&w.to_uppercase()))
-                .filter(|w| w.len() >= 2 && w.chars().all(|ch| ch.is_ascii_uppercase() || ch == '-' || ch == '\''))
-                .collect();
-            if !words.is_empty() && words.iter().map(|w| w.len()).sum::<usize>() >= 4 {
-                c.candidate_name = words.join(" ");
+    c.candidate_name = find_name(lines);
+
+    // UCN: 11 digits starting with a year, e.g. "UCN: 20160046870" (newer certificates)
+    for l in lines.iter().take(15) {
+        if let Some(m) = UCN_RE.captures(l) {
+            let year: i32 = m[1][..4].parse().unwrap_or(0);
+            if (2000..=current_year()).contains(&year) {
+                c.ucn = m[1].to_string();
                 break;
             }
         }
@@ -493,7 +556,9 @@ fn tidy_profile(s: &str) -> String {
     let s = re_space.replace_all(s, "(");
     let s = re_close.replace_all(&s, ")$1 ");
     let s = s.replace(") ,", "),").replace(")-", "),").replace(").", "),");
-    s.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches([',', ' ']).to_string()
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s = Regex::new(r"\)\s+([A-Z])").unwrap().replace_all(&s, "), $1");
+    s.trim_end_matches([',', ' ']).to_string()
 }
 
 /// Try to read a table row (subject, level, grade, profile) from one line.
@@ -556,6 +621,7 @@ fn parse_row(line: &str, exam: Exam) -> Option<Subject> {
 fn is_table_end(line: &str) -> bool {
     let l = line.to_lowercase();
     line.matches('*').count() >= 5
+        || line.matches(['.', '•', '·']).count() >= 12 && !line.chars().any(|c| c.is_ascii_alphabetic())
         || l.contains("registrar")
         || l.contains("council was")
         || l.contains("chairman")
@@ -608,12 +674,20 @@ fn read_subjects(lines: &[String], c: &mut Certificate) {
                 continue;
             }
             let up = seg_clean.to_uppercase();
-            if PAREN_GRADE.is_match(&up) {
-                if !last.profile.is_empty() {
+            let profile_part = PAREN_GRADE.is_match(&up)
+                || (seg_clean.contains(',') && seg_clean.chars().all(|c| !c.is_ascii_lowercase()));
+            if profile_part {
+                if last.profile.ends_with(',') {
+                    last.profile.push(' ');
+                } else if !last.profile.is_empty() {
                     last.profile.push_str(", ");
                 }
                 last.profile.push_str(&tidy_profile(seg_clean));
                 last.profile = tidy_profile(&last.profile.replace(",,", ","));
+                // An item split over two lines: "USE OF KNOWLEDGE, ENQUIRY," + "COMMUNICATION(B)"
+                if !PAREN_GRADE.is_match(&up) {
+                    last.profile.push(',');
+                }
             } else if si == 0 && lines_since_row <= 1 && !last.subject_wrapped && looks_like_subject_part(seg_clean) {
                 last.name = format!("{} {}", last.name, seg_clean);
                 last.subject_wrapped = true;

@@ -117,12 +117,13 @@ fn csv_layouts() {
     let per_subject = rows(&c, Layout::PerSubject);
     assert_eq!(per_subject.len(), 3);
     assert_eq!(per_subject[0].len(), header(Layout::PerSubject).len());
-    assert_eq!(per_subject[2][7], "MANAGEMENT OF BUSINESS");
+    assert_eq!(per_subject[2][10], "MANAGEMENT OF BUSINESS");
+    assert_eq!((per_subject[0][8].as_str(), per_subject[0][9].as_str()), ("3", "3"));
     let per_cert = rows(&c, Layout::PerCertificate);
     assert_eq!(per_cert.len(), 1);
     assert_eq!(per_cert[0].len(), header(Layout::PerCertificate).len());
     assert_eq!(
-        per_cert[0][10],
+        per_cert[0][11],
         "COMMUNICATION STUDIES (UNIT 1) 5 | INFORMATION TECHNOLOGY (UNIT 2) 4 | MANAGEMENT OF BUSINESS (UNIT 2) 5"
     );
 }
@@ -139,3 +140,47 @@ fn grade_words_tolerate_ocr() {
     assert_eq!(standard_subject("AGRICULTURAL SCTENCE DOUBLE AWARD *").0, "AGRICULTURAL SCIENCE DOUBLE AWARD");
 }
 
+
+
+#[test]
+fn csec_2016_layout_with_ucn() {
+    // Newer layout: UCN top left, name under "This is to certify that"
+    let c = parse(&fixture("csec2016_photo_tesseract.txt"));
+    assert_eq!(c.exam, Exam::Csec);
+    assert_eq!(c.candidate_name, "ANNA MARIE DOE");
+    assert_eq!(c.ucn, "20160099999");
+    assert_eq!(c.candidate_code, "");
+    assert_eq!(c.registration_number, "1001099999");
+    assert_eq!(c.serial, "1C9999991");
+    assert_eq!(
+        names(&c),
+        ["CARIBBEAN HISTORY", "ENGLISH A", "ENGLISH B", "MATHEMATICS", "OFFICE ADMINISTRATION",
+         "PRINCIPLES OF ACCOUNTS", "PRINCIPLES OF BUSINESS", "RELIGIOUS EDUCATION"]
+    );
+    // An item wrapped over two lines without its own grade
+    assert_eq!(c.subjects[0].profile, "ENOWLEDGE AND COMPREHENSION(B), USE OF KNOWLEDGE, ENQUIRY, COMMUNT.CATION(B)");
+    // Comma lost by OCR between items is restored
+    assert_eq!(c.subjects[5].profile, "KNOWLEDGE(A), APPLICATION(B), INTERPRETATION(B)");
+}
+
+#[test]
+fn name_found_wherever_ocr_puts_it() {
+    let date = "Date of Birth 19 SEPTEMBER, 1999     Registration Number 1001099999\n";
+    for top in [
+        // own line under the heading
+        "UCN: 20160099999   This is to certify that\n   ANNA MARIE DOE\n",
+        // merged with the heading
+        "UCN: 20160099999   This is to certify that  ANNA MARIE DOE\n",
+        // heading misread, name merged with the UCN
+        "UCN: 20160099999      ANNA MARIE DOE\n",
+        // script heading unreadable
+        "UCN: 20160099999   Thia ia tn eertily thnt\n   ANNA MARIE DOE\n",
+    ] {
+        let c = parse(&format!("CARIBBEAN SECONDARY EDUCATION CERTIFICATE\n{top}{date}"));
+        assert_eq!(c.candidate_name, "ANNA MARIE DOE", "for: {top:?}");
+        assert_eq!(c.ucn, "20160099999");
+    }
+    // Older certificates: no UCN, candidate code beside the heading
+    let c = parse(&format!("SECONDARY EDUCATION CERTIFICATE\nKXSG09009999   This is to certify that\n   JANE DOE\n{date}"));
+    assert_eq!((c.candidate_name.as_str(), c.ucn.as_str(), c.candidate_code.as_str()), ("JANE DOE", "", "KXSG09009999"));
+}
