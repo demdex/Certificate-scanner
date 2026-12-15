@@ -148,6 +148,21 @@ impl Scanner<'_> {
     }
 }
 
+/// Replace a CSV's contents with `header` + `rows` (written to a temp file first).
+fn rewrite_csv(path: &Path, header: &[String], rows: &[Vec<String>]) -> anyhow::Result<()> {
+    let tmp = path.with_extension("csv.tmp");
+    {
+        let mut w = csv::Writer::from_path(&tmp)?;
+        w.write_record(header)?;
+        for r in rows {
+            w.write_record(r)?;
+        }
+        w.flush()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 /// Sleep up to `d`, waking early if cancelled. Returns true if cancelled.
 fn wait_or_cancel(d: Duration, cancel: &AtomicBool) -> bool {
     let step = Duration::from_millis(100);
@@ -182,7 +197,18 @@ fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &AtomicBool) -> anyh
     let _ = tx.send(Msg::Header(header.clone()));
 
     // Earlier results in the same CSV: keep them and don't scan those files again
-    let existing = if s.skip_known { existing_csv(&s.output, &header)? } else { None };
+    let mut existing = if s.skip_known { existing_csv(&s.output, &header)? } else { None };
+
+    // Files that failed last time are scanned again: drop their old error rows
+    if let Some(rows) = &mut existing {
+        let status_i = header.iter().position(|h| h == "status");
+        let before = rows.len();
+        rows.retain(|r| !status_i.and_then(|i| r.get(i)).is_some_and(|st| st.starts_with("error:")));
+        if rows.len() != before {
+            rewrite_csv(&s.output, &header, rows)
+                .map_err(|e| anyhow::anyhow!("Can't update {} ({e}). Is it open in Excel?", s.output.display()))?;
+        }
+    }
     let known: HashSet<PathBuf> = existing
         .iter()
         .flatten()

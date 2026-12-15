@@ -58,7 +58,7 @@ To watch a folder, add it, tick **Keep watching folders for new scans**, then pr
 
 ### Adding to an existing CSV
 
-**Skip certificates already in the CSV** is on by default. With it on, the app adds new results to the existing CSV and skips any file already listed there. You can stop, close the app, come back tomorrow and press Scan and watch again, and only new certificates get processed. Earlier rows show in the table too.
+**Skip certificates already in the CSV** is on by default. With it on, the app adds new results to the existing CSV and skips any file already listed there. You can stop, close the app, come back tomorrow and press Scan and watch again, and only new certificates get processed. Files that failed with an error last time are scanned again, and their old error rows are removed. Earlier rows show in the table too.
 
 - **Turning it off** replaces the CSV with a fresh one.
 - **If the CSV's columns don't match** (for example after you edit `fields.toml`), the app asks you to choose a new CSV name rather than mixing column layouts.
