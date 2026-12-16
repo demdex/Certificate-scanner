@@ -12,7 +12,8 @@ echo "1/4  Building the app..."
 cargo build --release
 
 echo "2/4  Building the LiteParse OCR engine (first time takes a while)..."
-cargo install liteparse --locked --root "$TOOLS"
+# Pinned so every build reads certificates the same way; change deliberately.
+cargo install liteparse --version 2.25.0 --locked --root "$TOOLS"
 
 rm -rf "$OUT"
 mkdir -p "$ENGINE/models"

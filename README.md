@@ -138,4 +138,5 @@ Use `\x27` for an apostrophe inside a pattern.
 - `src/core.rs` holds file discovery, the engine call, folder watching and generic field rules.
 - `src/cxc.rs` is the CXC certificate reader; its tests in `src/cxc/tests.rs` use anonymised OCR text from real slips in `tests/fixtures/`.
 - `src/main.rs` holds the GUI (egui).
+- The OCR engine version is pinned in `scripts/make-portable.ps1` (`$liteparseVersion`), so every build reads certificates the same way. Change it deliberately, and compare a few test scans after upgrading.
 - The app calls `lit parse <file> --ocr-backend ocria-nano --format text`, with `LITEPARSE_MODEL_DIR` and `ORT_DYLIB_PATH` pointed into `engine\`.

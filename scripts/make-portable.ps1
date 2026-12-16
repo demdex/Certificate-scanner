@@ -19,7 +19,9 @@ cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 Write-Host "2/4  Building the LiteParse OCR engine (first time takes a while)..." -ForegroundColor Cyan
-cargo install liteparse --locked --root $tools
+# Pinned so every build reads certificates the same way; change deliberately.
+$liteparseVersion = "2.25.0"
+cargo install liteparse --version $liteparseVersion --locked --root $tools
 if ($LASTEXITCODE -ne 0) { throw "cargo install liteparse failed" }
 
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
