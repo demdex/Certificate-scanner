@@ -120,6 +120,12 @@ impl Certificate {
         if i.is_empty() { "ok".into() } else { i.join("; ") }
     }
 
+    /// What identifies this physical certificate: its 1C serial number,
+    /// or failing that the registration number + sitting.
+    pub fn dup_key(&self) -> Option<String> {
+        dup_key(&self.serial, self.exam.label(), &self.registration_number, &self.sitting)
+    }
+
     /// CSEC grades I–III and CAPE grades I–V are passes.
     pub fn passes(&self) -> usize {
         let max = if self.exam == Exam::Cape { 5 } else { 3 };
@@ -127,6 +133,40 @@ impl Certificate {
             .iter()
             .filter(|s| s.grade_num.is_some_and(|g| g <= max))
             .count()
+    }
+}
+
+fn dup_key(serial: &str, exam: &str, reg: &str, sitting: &str) -> Option<String> {
+    if !serial.is_empty() {
+        Some(format!("serial:{}", serial.to_uppercase()))
+    } else if !reg.is_empty() && !sitting.is_empty() {
+        Some(format!("reg:{exam}:{reg}:{}", sitting.to_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// The same key, read back from a CSV row written by `rows` (with `header`).
+pub fn dup_key_from_row(header: &[String], row: &[String]) -> Option<String> {
+    let col = |name: &str| {
+        header.iter().position(|h| h == name).and_then(|i| row.get(i)).map(String::as_str).unwrap_or("")
+    };
+    dup_key(col("certificate_serial"), col("exam"), col("registration_number"), col("sitting"))
+}
+
+/// Two certificates with the same key are the same one unless their
+/// registration numbers were both read and differ (guards against a misread serial).
+pub fn same_certificate(reg_a: &str, reg_b: &str) -> bool {
+    reg_a.is_empty() || reg_b.is_empty() || reg_a == reg_b
+}
+
+/// Mark every row of a certificate as a duplicate of an earlier file.
+pub fn mark_duplicate(rows: &mut [Vec<String>], first_file: &str) {
+    let note = format!("duplicate of {first_file}");
+    for r in rows {
+        if let Some(st) = r.last_mut() {
+            *st = if st == "ok" { note.clone() } else { format!("{note}; {st}") };
+        }
     }
 }
 

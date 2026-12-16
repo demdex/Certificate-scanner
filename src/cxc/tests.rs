@@ -23,7 +23,7 @@ fn csec_clean() {
     assert_eq!(c.registration_number, "0900499999");
     assert_eq!(c.subjects_expected, Some(11));
     assert_eq!(c.sitting, "JUNE 2010");
-    assert_eq!(c.serial, "1C9999999");
+    assert_eq!(c.serial, "1C9999997");
     assert_eq!(
         names(&c),
         [
@@ -183,4 +183,39 @@ fn name_found_wherever_ocr_puts_it() {
     // Older certificates: no UCN, candidate code beside the heading
     let c = parse(&format!("SECONDARY EDUCATION CERTIFICATE\nKXSG09009999   This is to certify that\n   JANE DOE\n{date}"));
     assert_eq!((c.candidate_name.as_str(), c.ucn.as_str(), c.candidate_code.as_str()), ("JANE DOE", "", "KXSG09009999"));
+}
+
+#[test]
+fn duplicate_keys() {
+    let a = parse(&fixture("cape_clean.txt"));
+    assert_eq!(a.dup_key().as_deref(), Some("serial:1C9999998"));
+    // Same key read back from the CSV row, in either layout
+    for layout in [Layout::PerSubject, Layout::PerCertificate] {
+        let mut h = vec!["file".to_string()];
+        h.extend(header(layout));
+        let mut r = rows(&a, layout).remove(0);
+        r.insert(0, "a.jpg".into());
+        assert_eq!(dup_key_from_row(&h, &r), a.dup_key());
+    }
+    // No serial: registration number + sitting
+    let mut b = a.clone();
+    b.serial.clear();
+    assert_eq!(b.dup_key().as_deref(), Some("reg:CAPE:1300499999:JUNE 2013"));
+    b.registration_number.clear();
+    assert_eq!(b.dup_key(), None);
+
+    let mut rs = rows(&a, Layout::PerSubject);
+    mark_duplicate(&mut rs, "scan_0001.jpg");
+    assert!(rs.iter().all(|r| r.last().unwrap() == "duplicate of scan_0001.jpg"));
+}
+
+#[test]
+fn serial_match_needs_agreeing_registration() {
+    let a = parse(&fixture("cape_clean.txt"));
+    let mut b = a.clone();
+    assert!(same_certificate(&a.registration_number, &b.registration_number));
+    b.registration_number = "1399999999".into(); // OCR misread a serial into another candidate's
+    assert!(!same_certificate(&a.registration_number, &b.registration_number));
+    b.registration_number.clear(); // unreadable: trust the serial
+    assert!(same_certificate(&a.registration_number, &b.registration_number));
 }

@@ -5,7 +5,7 @@ mod core;
 mod cxc;
 
 use crate::core::{CompiledRule, Engine, FolderWatcher, app_dir, collect_files, compile_rules, existing_csv, extract};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
@@ -83,6 +83,8 @@ struct Scanner<'a> {
     header: Vec<String>,
     wtr: csv::Writer<std::fs::File>,
     text_dir: PathBuf,
+    /// Certificates already in the CSV: duplicate key -> (file it first came from, registration number)
+    seen: HashMap<String, (String, String)>,
     ok: usize,
     failed: usize,
 }
@@ -98,7 +100,7 @@ impl Scanner<'_> {
                     let stem = file.file_stem().unwrap_or_default().to_string_lossy();
                     let _ = std::fs::write(self.text_dir.join(format!("{stem}.txt")), &text);
                 }
-                let mut rows = self.extract_rows(&text);
+                let mut rows = self.extract_rows(&text, file);
                 for r in &mut rows {
                     r.insert(0, path.clone());
                     if s.raw_text {
@@ -128,9 +130,26 @@ impl Scanner<'_> {
     }
 
     /// Rows for one certificate's OCR text, without the file/raw_text columns.
-    fn extract_rows(&self, text: &str) -> Vec<Vec<String>> {
+    fn extract_rows(&mut self, text: &str, file: &Path) -> Vec<Vec<String>> {
         match self.s.mode {
-            Mode::Cxc(layout) => cxc::rows(&cxc::parse(text), layout),
+            Mode::Cxc(layout) => {
+                let cert = cxc::parse(text);
+                let mut rows = cxc::rows(&cert, layout);
+                if let Some(key) = cert.dup_key() {
+                    let path = file.display().to_string();
+                    match self.seen.get(&key) {
+                        Some((first, reg)) if *first != path && cxc::same_certificate(reg, &cert.registration_number) => {
+                            let name = Path::new(first).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(first.clone());
+                            cxc::mark_duplicate(&mut rows, &name);
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.seen.insert(key, (path, cert.registration_number.clone()));
+                        }
+                    }
+                }
+                rows
+            }
             Mode::Custom => {
                 let mut row = Vec::new();
                 let mut missing = Vec::new();
@@ -223,6 +242,18 @@ fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &AtomicBool) -> anyh
         anyhow::bail!("No supported certificate files found.");
     }
 
+    // Certificates already in the CSV, for the duplicate check
+    let mut seen: HashMap<String, (String, String)> = HashMap::new();
+    if matches!(s.mode, Mode::Cxc(_)) {
+        let reg_i = header.iter().position(|h| h == "registration_number");
+        for r in existing.iter().flatten() {
+            if let (Some(key), Some(file)) = (cxc::dup_key_from_row(&header, r), r.first()) {
+                let reg = reg_i.and_then(|i| r.get(i)).cloned().unwrap_or_default();
+                seen.entry(key).or_insert_with(|| (file.clone(), reg));
+            }
+        }
+    }
+
     let open_err = |e: std::io::Error| anyhow::anyhow!("Can't write {} ({e}). Is it open in Excel?", s.output.display());
     let wtr = if let Some(rows) = existing {
         let _ = tx.send(Msg::Existing(rows));
@@ -240,7 +271,7 @@ fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &AtomicBool) -> anyh
     if s.dump_text {
         std::fs::create_dir_all(&text_dir)?;
     }
-    let mut sc = Scanner { s, rules, header, wtr, text_dir, ok: 0, failed: 0 };
+    let mut sc = Scanner { s, rules, header, wtr, text_dir, seen, ok: 0, failed: 0 };
 
     // 1. Everything already in the folders
     let _ = tx.send(Msg::Queued(files.len()));

@@ -102,6 +102,12 @@ From the subject table it reads every row:
 
 Values that couldn't be read are left blank, not guessed.
 
+**Duplicates.** When the same certificate is scanned twice, the second copy's status starts with **`duplicate of <first file>`**. This works within a session and against everything already in the CSV. Its rows are still written, so nothing is lost; filter on "duplicate" to remove or review them.
+
+- A certificate is identified by its **1C serial number**. If the serial can't be read, the registration number plus the sitting is used instead.
+- Matching serials only count as a duplicate when the registration numbers also agree, or one couldn't be read. This stops a misread serial from flagging a different candidate's certificate.
+- Re-scanning the same file (e.g. after an error) isn't counted as a duplicate.
+
 **New or renamed subjects.** CXC adds subjects over time. Put a `cxc_subjects.txt` file beside the app with one subject name per line, and those names are recognised too.
 
 **Excel and leading zeros.** Registration numbers can start with 0 (e.g. `0912345678`), and Excel drops the zero when you double-click a CSV. To keep it, open the CSV with *Data → From Text/CSV* and set *registration_number* to *Text*. The CSV file itself is correct; only Excel's display changes it.
