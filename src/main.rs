@@ -6,13 +6,14 @@ mod cxc;
 
 use crate::core::{CompiledRule, Engine, FolderWatcher, app_dir, collect_files, compile_rules, existing_csv, extract};
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::Mutex;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -67,6 +68,8 @@ struct JobSettings {
     engine: Engine,
     watch: bool,
     skip_known: bool,
+    /// How many certificates are OCR'd at the same time
+    workers: usize,
 }
 
 const POLL_EVERY: Duration = Duration::from_secs(2);
@@ -90,11 +93,12 @@ struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
-    fn scan(&mut self, file: &Path, tx: &Sender<Msg>) -> anyhow::Result<()> {
+    /// Turn one file's OCR result into CSV rows and write them.
+    fn handle(&mut self, file: &Path, ocr: anyhow::Result<String>, tx: &Sender<Msg>) -> anyhow::Result<()> {
         let s = self.s;
         let name = file.file_name().unwrap_or_default().to_string_lossy().to_string();
         let path = file.display().to_string();
-        let (rows, log) = match s.engine.ocr(file, s.dpi) {
+        let (rows, log) = match ocr {
             Ok(text) => {
                 if s.dump_text {
                     let stem = file.file_stem().unwrap_or_default().to_string_lossy();
@@ -182,21 +186,7 @@ fn rewrite_csv(path: &Path, header: &[String], rows: &[Vec<String>]) -> anyhow::
     Ok(())
 }
 
-/// Sleep up to `d`, waking early if cancelled. Returns true if cancelled.
-fn wait_or_cancel(d: Duration, cancel: &AtomicBool) -> bool {
-    let step = Duration::from_millis(100);
-    let mut waited = Duration::ZERO;
-    while waited < d {
-        if cancel.load(Ordering::Relaxed) {
-            return true;
-        }
-        std::thread::sleep(step);
-        waited += step;
-    }
-    cancel.load(Ordering::Relaxed)
-}
-
-fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &AtomicBool) -> anyhow::Result<()> {
+fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &Arc<AtomicBool>) -> anyhow::Result<()> {
     let mut header = vec!["file".to_string()];
     let rules: Vec<CompiledRule> = match s.mode {
         Mode::Cxc(layout) => {
@@ -273,42 +263,82 @@ fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &AtomicBool) -> anyh
     }
     let mut sc = Scanner { s, rules, header, wtr, text_dir, seen, ok: 0, failed: 0 };
 
-    // 1. Everything already in the folders
-    let _ = tx.send(Msg::Queued(files.len()));
-    for file in &files {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = tx.send(Msg::Finished { ok: sc.ok, failed: sc.failed, cancelled: true });
-            return Ok(());
-        }
-        sc.scan(file, tx)?;
-    }
-
-    // 2. Watch mode: keep picking up new scans until Stop
-    if s.watch {
-        let dirs: Vec<PathBuf> = s.inputs.iter().filter(|p| p.is_dir()).cloned().collect();
-        let mut watcher = FolderWatcher::new(dirs, s.recursive, known.into_iter().chain(files));
-        loop {
-            let _ = tx.send(Msg::Watching { folders: watcher.dir_count() });
-            if wait_or_cancel(POLL_EVERY, cancel) {
-                break;
-            }
-            let new = watcher.poll();
-            if new.is_empty() {
-                continue;
-            }
-            let _ = tx.send(Msg::Queued(new.len()));
-            for file in &new {
-                if cancel.load(Ordering::Relaxed) {
+    // OCR runs in `workers` threads (each a separate engine process). Results come
+    // back here, so writing the CSV, the duplicate check and folder watching all
+    // stay on this one thread.
+    let (work_tx, work_rx) = channel::<PathBuf>();
+    let work_rx = Arc::new(Mutex::new(work_rx));
+    // None = skipped because Stop was pressed (not written, so picked up next time)
+    let (res_tx, res_rx) = channel::<(PathBuf, Option<anyhow::Result<String>>)>();
+    let pool: Vec<_> = (0..s.workers.max(1))
+        .map(|_| {
+            let (work_rx, res_tx, engine, dpi) = (work_rx.clone(), res_tx.clone(), s.engine.clone(), s.dpi);
+            let cancel = cancel.clone();
+            std::thread::spawn(move || loop {
+                let next = work_rx.lock().ok().and_then(|rx| rx.recv().ok());
+                let Some(file) = next else { break };
+                let result = (!cancel.load(Ordering::Relaxed)).then(|| engine.ocr(&file, dpi));
+                if res_tx.send((file, result)).is_err() {
                     break;
                 }
-                sc.scan(file, tx)?;
-            }
-        }
-        let _ = tx.send(Msg::Finished { ok: sc.ok, failed: sc.failed, cancelled: true });
-        return Ok(());
+            })
+        })
+        .collect();
+    drop(res_tx);
+
+    let mut outstanding = files.len();
+    let _ = tx.send(Msg::Queued(files.len()));
+    for f in &files {
+        work_tx.send(f.clone())?;
     }
 
-    let _ = tx.send(Msg::Finished { ok: sc.ok, failed: sc.failed, cancelled: false });
+    let mut watcher = s.watch.then(|| {
+        let dirs: Vec<PathBuf> = s.inputs.iter().filter(|p| p.is_dir()).cloned().collect();
+        FolderWatcher::new(dirs, s.recursive, known.into_iter().chain(files.iter().cloned()))
+    });
+    let mut last_poll = Instant::now();
+    let mut told_watching = false;
+
+    loop {
+        match res_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok((file, Some(result))) => {
+                outstanding -= 1;
+                sc.handle(&file, result, tx)?;
+            }
+            Ok((_, None)) => outstanding -= 1,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        let cancelled = cancel.load(Ordering::Relaxed);
+        if outstanding == 0 && (cancelled || watcher.is_none()) {
+            break;
+        }
+        // Watch mode: look for new scans every couple of seconds, even while busy
+        if let Some(w) = watcher.as_mut().filter(|_| !cancelled) {
+            if outstanding == 0 && !told_watching {
+                let _ = tx.send(Msg::Watching { folders: w.dir_count() });
+                told_watching = true;
+            }
+            if last_poll.elapsed() >= POLL_EVERY {
+                last_poll = Instant::now();
+                let new = w.poll();
+                if !new.is_empty() {
+                    let _ = tx.send(Msg::Queued(new.len()));
+                    outstanding += new.len();
+                    told_watching = false;
+                    for f in new {
+                        work_tx.send(f)?;
+                    }
+                }
+            }
+        }
+    }
+    drop(work_tx);
+    for t in pool {
+        let _ = t.join();
+    }
+    let stopped = s.watch || cancel.load(Ordering::Relaxed);
+    let _ = tx.send(Msg::Finished { ok: sc.ok, failed: sc.failed, cancelled: stopped });
     Ok(())
 }
 
@@ -340,6 +370,8 @@ struct App {
     last_output: Option<PathBuf>,
     watch: bool,
     skip_known: bool,
+    /// Certificates read at once; None = automatic
+    workers: Option<usize>,
     /// Some(folders) while idle-watching
     watching: Option<usize>,
     earlier_rows: usize,
@@ -373,6 +405,7 @@ impl App {
             last_output: None,
             watch: false,
             skip_known: true,
+            workers: None,
             watching: None,
             earlier_rows: 0,
             last_added: None,
@@ -418,6 +451,7 @@ impl App {
             engine: self.engine.clone(),
             watch: self.watch && self.inputs.iter().any(|p| p.is_dir()),
             skip_known: self.skip_known,
+            workers: self.workers.unwrap_or_else(auto_workers),
         };
         let c = cancel.clone();
         std::thread::spawn(move || run_job(settings, tx, c));
@@ -502,6 +536,12 @@ impl App {
             }
         }
     }
+}
+
+/// One fewer than the processor cores (keeps the PC responsive), at most 4:
+/// each one is a separate OCR engine using its own memory.
+fn auto_workers() -> usize {
+    std::thread::available_parallelism().map(|n| n.get().saturating_sub(1)).unwrap_or(1).clamp(1, 4)
 }
 
 fn open_path(p: &Path) {
@@ -652,6 +692,24 @@ impl eframe::App for App {
                             ui.selectable_value(&mut self.dpi, Some(400), "Very high (400 dpi)");
                         });
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Read at once:");
+                    let auto = auto_workers();
+                    let label = |w: Option<usize>| match w {
+                        None => format!("Auto ({auto})"),
+                        Some(1) => "1 certificate".to_string(),
+                        Some(n) => format!("{n} certificates"),
+                    };
+                    egui::ComboBox::from_id_salt("workers")
+                        .selected_text(label(self.workers))
+                        .show_ui(ui, |ui| {
+                            for w in [None, Some(1), Some(2), Some(3), Some(4), Some(6), Some(8)] {
+                                ui.selectable_value(&mut self.workers, w, label(w));
+                            }
+                        })
+                        .response
+                        .on_hover_text("How many certificates are read side by side. Faster for a folder that's already full, or several scanners saving to one folder.\nEach one uses its own memory: on an older or low-memory PC choose 1 or 2.");
+                });
                 ui.checkbox(&mut self.raw_text, "Add full OCR text column");
                 ui.checkbox(&mut self.dump_text, "Save OCR text files (for tuning rules)");
                 ui.checkbox(&mut self.skip_known, "Skip certificates already in the CSV (add to it)")
@@ -713,7 +771,7 @@ impl eframe::App for App {
             ui.add_space(6.0);
             if self.running() || self.total > 0 {
                 let frac = if self.total == 0 { 0.0 } else { self.done as f32 / self.total as f32 };
-                ui.add(egui::ProgressBar::new(frac).text(format!("{} / {}", self.done, self.total)).animate(self.running()));
+                ui.add(egui::ProgressBar::new(frac).text(format!("{} / {}", self.done, self.total)).animate(self.running() && self.done < self.total));
             }
             if let Some(folders) = self.watching {
                 ui.horizontal(|ui| {

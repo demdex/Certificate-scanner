@@ -39,6 +39,7 @@ On Mac or Linux, run `bash scripts/make-portable.sh` instead.
 
 1. **Add certificates.** Use *Add files…* or *Add folder…*, or drag files and folders onto the window. You can also drop them onto the .exe icon. Supported formats: PDF, JPG, PNG, TIFF, BMP, WebP, GIF.
 2. **Options**
+   - *Read at once:* how many certificates are read side by side. *Auto* uses one fewer than the PC's processor cores, up to 4. More is faster for a folder that already holds a backlog, or when several scanners save to the same folder (give each scanner its own file-name prefix so names never clash). Each one runs its own OCR engine and uses its own memory, so choose 1 or 2 on an older or low-memory PC. Pressing Stop finishes the certificates already being read; any still waiting are picked up the next time you scan.
    - *Scan quality:* use High or Very high for small print or poor scans. Scanning is slower.
    - *Add full OCR text column:* puts everything the OCR read into the CSV.
    - *Save OCR text files:* writes `ocr_text\*.txt` next to the CSV. These help when tuning the field rules.
