@@ -64,6 +64,12 @@ To watch a folder, add it, tick **Keep watching folders for new scans**, then pr
 - **Turning it off** replaces the CSV with a fresh one.
 - **If the CSV's columns don't match** (for example after you edit `fields.toml`), the app asks you to choose a new CSV name rather than mixing column layouts.
 
+### Processing times
+
+- **On screen:** the **time** column shows how long each certificate took to read. Under the progress bar you'll see the last and average read time, certificates per hour, elapsed time, and an estimate of the time left.
+- **Log file:** every session writes a timing log beside the CSV, e.g. `certificates-log.csv`. It has one line per certificate (date and time, file, seconds, result) plus a *session start* line with the settings used and a closing line with the totals and certificates per hour. It's a separate file, so the data CSV's columns don't change. If the log is open in Excel, scanning carries on and only those log lines are skipped.
+- **Read time vs. per hour:** *read time* is how long one certificate takes. *Certificates per hour* counts only time spent working, not time spent waiting for new scans, and includes the effect of reading several at once.
+
 The **status** column shows `ok`, `missing: <fields>` or `error: …`. Sort or filter on it to find the certificates that need checking by hand.
 
 ## CXC certificates (CSEC and CAPE)

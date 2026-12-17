@@ -3,7 +3,9 @@
 
 mod core;
 mod cxc;
+mod timing;
 
+use crate::timing::{TimingLog, fmt_duration};
 use crate::core::{CompiledRule, Engine, FolderWatcher, app_dir, collect_files, compile_rules, existing_csv, extract};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -49,7 +51,7 @@ enum Msg {
     /// More files queued for OCR
     Queued(usize),
     /// All CSV rows produced from one file
-    Rows { rows: Vec<Vec<String>>, log: String },
+    Rows { rows: Vec<Vec<String>>, log: String, file: String, secs: f64 },
     /// Watching: idle, waiting for new scans
     Watching { folders: usize },
     Finished { ok: usize, failed: usize, cancelled: bool },
@@ -86,6 +88,9 @@ struct Scanner<'a> {
     header: Vec<String>,
     wtr: csv::Writer<std::fs::File>,
     text_dir: PathBuf,
+    timing: TimingLog,
+    started: Instant,
+    ocr_secs: f64,
     /// Certificates already in the CSV: duplicate key -> (file it first came from, registration number)
     seen: HashMap<String, (String, String)>,
     ok: usize,
@@ -94,7 +99,7 @@ struct Scanner<'a> {
 
 impl Scanner<'_> {
     /// Turn one file's OCR result into CSV rows and write them.
-    fn handle(&mut self, file: &Path, ocr: anyhow::Result<String>, tx: &Sender<Msg>) -> anyhow::Result<()> {
+    fn handle(&mut self, file: &Path, ocr: anyhow::Result<String>, secs: f64, tx: &Sender<Msg>) -> anyhow::Result<()> {
         let s = self.s;
         let name = file.file_name().unwrap_or_default().to_string_lossy().to_string();
         let path = file.display().to_string();
@@ -117,7 +122,7 @@ impl Scanner<'_> {
             Err(e) => {
                 // One row: file name + error in the status column
                 let mut r = vec![String::new(); self.header.len()];
-                r[0] = path;
+                r[0] = path.clone();
                 if let Some(i) = self.header.iter().position(|h| h == "status") {
                     r[i] = format!("error: {e:#}");
                 }
@@ -129,7 +134,12 @@ impl Scanner<'_> {
             self.wtr.write_record(r)?;
         }
         self.wtr.flush()?;
-        let _ = tx.send(Msg::Rows { rows, log });
+        // Timing log: one line per certificate, with its result
+        let status_i = self.header.iter().position(|h| h == "status");
+        let result = status_i.and_then(|i| rows.first().and_then(|r| r.get(i))).cloned().unwrap_or_default();
+        self.timing.event("scanned", &path, Some(secs), &result);
+        self.ocr_secs += secs;
+        let _ = tx.send(Msg::Rows { rows, log, file: path, secs });
         Ok(())
     }
 
@@ -261,7 +271,16 @@ fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &Arc<AtomicBool>) ->
     if s.dump_text {
         std::fs::create_dir_all(&text_dir)?;
     }
-    let mut sc = Scanner { s, rules, header, wtr, text_dir, seen, ok: 0, failed: 0 };
+    let mut timing = TimingLog::open(&s.output);
+    let settings = format!(
+        "{} file(s) queued; {} at once; {}; {}",
+        files.len(),
+        s.workers.max(1),
+        s.dpi.map(|d| format!("{d} dpi")).unwrap_or_else(|| "standard dpi".into()),
+        if s.watch { "watching folders" } else { "single pass" }
+    );
+    timing.event("session start", "", None, &settings);
+    let mut sc = Scanner { s, rules, header, wtr, text_dir, timing, started: Instant::now(), ocr_secs: 0.0, seen, ok: 0, failed: 0 };
 
     // OCR runs in `workers` threads (each a separate engine process). Results come
     // back here, so writing the CSV, the duplicate check and folder watching all
@@ -269,7 +288,7 @@ fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &Arc<AtomicBool>) ->
     let (work_tx, work_rx) = channel::<PathBuf>();
     let work_rx = Arc::new(Mutex::new(work_rx));
     // None = skipped because Stop was pressed (not written, so picked up next time)
-    let (res_tx, res_rx) = channel::<(PathBuf, Option<anyhow::Result<String>>)>();
+    let (res_tx, res_rx) = channel::<(PathBuf, Option<(anyhow::Result<String>, f64)>)>();
     let pool: Vec<_> = (0..s.workers.max(1))
         .map(|_| {
             let (work_rx, res_tx, engine, dpi) = (work_rx.clone(), res_tx.clone(), s.engine.clone(), s.dpi);
@@ -277,7 +296,12 @@ fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &Arc<AtomicBool>) ->
             std::thread::spawn(move || loop {
                 let next = work_rx.lock().ok().and_then(|rx| rx.recv().ok());
                 let Some(file) = next else { break };
-                let result = (!cancel.load(Ordering::Relaxed)).then(|| engine.ocr(&file, dpi));
+                // Time from starting to read this certificate to having its text
+                let result = (!cancel.load(Ordering::Relaxed)).then(|| {
+                    let t = Instant::now();
+                    let text = engine.ocr(&file, dpi);
+                    (text, t.elapsed().as_secs_f64())
+                });
                 if res_tx.send((file, result)).is_err() {
                     break;
                 }
@@ -301,9 +325,9 @@ fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &Arc<AtomicBool>) ->
 
     loop {
         match res_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok((file, Some(result))) => {
+            Ok((file, Some((result, secs)))) => {
                 outstanding -= 1;
-                sc.handle(&file, result, tx)?;
+                sc.handle(&file, result, secs, tx)?;
             }
             Ok((_, None)) => outstanding -= 1,
             Err(RecvTimeoutError::Timeout) => {}
@@ -338,6 +362,15 @@ fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &Arc<AtomicBool>) ->
         let _ = t.join();
     }
     let stopped = s.watch || cancel.load(Ordering::Relaxed);
+    let n = sc.ok + sc.failed;
+    let wall = sc.started.elapsed().as_secs_f64();
+    let avg = if n > 0 {
+        format!("; average read time {:.2} s; {:.0} certificates per hour", sc.ocr_secs / n as f64, n as f64 / wall.max(0.001) * 3600.0)
+    } else {
+        String::new()
+    };
+    let summary = format!("{} scanned, {} failed in {}{avg}", sc.ok, sc.failed, fmt_duration(sc.started.elapsed()));
+    sc.timing.event(if stopped { "session stopped" } else { "session finished" }, "", Some(sc.started.elapsed().as_secs_f64()), &summary);
     let _ = tx.send(Msg::Finished { ok: sc.ok, failed: sc.failed, cancelled: stopped });
     Ok(())
 }
@@ -376,6 +409,14 @@ struct App {
     watching: Option<usize>,
     earlier_rows: usize,
     last_added: Option<String>,
+    /// Processing time per file this session (seconds)
+    file_secs: HashMap<String, f64>,
+    last_secs: Option<f64>,
+    ocr_secs_total: f64,
+    /// Time spent with certificates waiting or being read (excludes idle watching)
+    busy: Duration,
+    last_tick: Option<Instant>,
+    run_started: Option<Instant>,
 }
 
 impl App {
@@ -409,6 +450,12 @@ impl App {
             watching: None,
             earlier_rows: 0,
             last_added: None,
+            file_secs: HashMap::new(),
+            last_secs: None,
+            ocr_secs_total: 0.0,
+            busy: Duration::ZERO,
+            last_tick: None,
+            run_started: None,
         }
     }
 
@@ -466,6 +513,12 @@ impl App {
         self.watching = None;
         self.earlier_rows = 0;
         self.last_added = None;
+        self.file_secs.clear();
+        self.last_secs = None;
+        self.ocr_secs_total = 0.0;
+        self.busy = Duration::ZERO;
+        self.last_tick = Some(Instant::now());
+        self.run_started = Some(Instant::now());
         self.last_output = Some(output);
     }
 
@@ -491,6 +544,16 @@ impl App {
         })
     }
 
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_tick {
+            if self.running() && self.done < self.total {
+                self.busy += now - last;
+            }
+        }
+        self.last_tick = Some(now);
+    }
+
     fn poll(&mut self) {
         let Some(job) = &self.job else { return };
         let mut finished = false;
@@ -506,8 +569,11 @@ impl App {
                     self.watching = None;
                 }
                 Msg::Watching { folders } => self.watching = Some(folders),
-                Msg::Rows { rows, log } => {
+                Msg::Rows { rows, log, file, secs } => {
                     self.done += 1;
+                    self.file_secs.insert(file, secs);
+                    self.last_secs = Some(secs);
+                    self.ocr_secs_total += secs;
                     self.last_added = rows.first().and_then(|r| r.first()).and_then(|f| Path::new(f).file_name()).map(|n| n.to_string_lossy().to_string());
                     self.rows.extend(rows);
                     self.log.push(log);
@@ -515,7 +581,13 @@ impl App {
                 Msg::Finished { ok, failed, cancelled } => {
                     self.watching = None;
                     let what = if cancelled { "Stopped" } else { "Finished" };
-                    self.summary = Some(format!("{what}: {ok} scanned, {failed} failed. Saved to the CSV."));
+                    let took = self.run_started.map(|t| format!(" in {}", fmt_duration(t.elapsed()))).unwrap_or_default();
+                    let avg = if self.done > 0 {
+                        format!(", average read time {}", fmt_duration(Duration::from_secs_f64(self.ocr_secs_total / self.done as f64)))
+                    } else {
+                        String::new()
+                    };
+                    self.summary = Some(format!("{what}: {ok} scanned, {failed} failed{took}{avg}. Saved to the CSV; times in the log."));
                     finished = true;
                 }
                 Msg::Fatal(e) => {
@@ -561,6 +633,7 @@ fn open_path(p: &Path) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.tick();
         self.poll();
         if self.running() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -772,6 +845,25 @@ impl eframe::App for App {
             if self.running() || self.total > 0 {
                 let frac = if self.total == 0 { 0.0 } else { self.done as f32 / self.total as f32 };
                 ui.add(egui::ProgressBar::new(frac).text(format!("{} / {}", self.done, self.total)).animate(self.running() && self.done < self.total));
+                if self.done > 0 {
+                    let mut parts = Vec::new();
+                    if let Some(last) = self.last_secs {
+                        parts.push(format!("Last: {}", fmt_duration(Duration::from_secs_f64(last))));
+                    }
+                    parts.push(format!("Average read time: {}", fmt_duration(Duration::from_secs_f64(self.ocr_secs_total / self.done as f64))));
+                    if let Some(r) = timing::rate(self.done, self.total, self.busy) {
+                        let at_once = self.workers.unwrap_or_else(auto_workers);
+                        let note = if at_once > 1 { format!(" ({at_once} at once)") } else { String::new() };
+                        parts.push(format!("{:.0} certificates per hour{note}", r.per_hour));
+                        if let Some(left) = r.remaining.filter(|_| self.running()) {
+                            parts.push(format!("about {} left", fmt_duration(left)));
+                        }
+                    }
+                    if let Some(t) = self.run_started {
+                        parts.push(format!("Elapsed: {}", fmt_duration(t.elapsed())));
+                    }
+                    ui.label(egui::RichText::new(parts.join("  ·  ")).weak());
+                }
             }
             if let Some(folders) = self.watching {
                 ui.horizontal(|ui| {
@@ -827,20 +919,33 @@ impl eframe::App for App {
             cols.extend(rest);
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 let mut tb = TableBuilder::new(ui).striped(true).resizable(true).stick_to_bottom(true);
-                for _ in &cols {
+                for (n, _) in cols.iter().enumerate() {
                     tb = tb.column(Column::initial(150.0).at_least(60.0).clip(true));
+                    if n == 0 {
+                        tb = tb.column(Column::initial(64.0).at_least(48.0)); // processing time
+                    }
                 }
                 tb.header(22.0, |mut h| {
-                    for &i in &cols {
+                    for (n, &i) in cols.iter().enumerate() {
                         h.col(|ui| {
                             ui.strong(self.header[i].replace('_', " "));
                         });
+                        if n == 0 {
+                            h.col(|ui| {
+                                ui.strong("time").on_hover_text("Seconds taken to read this certificate (this session only)");
+                            });
+                        }
                     }
                 })
                 .body(|body| {
                     body.rows(20.0, self.rows.len(), |mut row| {
-                        let r = &self.rows[row.index()];
-                        for &i in &cols {
+                        let idx = row.index();
+                        let r = &self.rows[idx];
+                        // Time shown once per certificate: on its first row
+                        let file = r.first().cloned().unwrap_or_default();
+                        let first_of_file = idx == 0 || self.rows[idx - 1].first() != Some(&file);
+                        let secs = self.file_secs.get(&file).copied().filter(|_| first_of_file);
+                        for (n, &i) in cols.iter().enumerate() {
                             let v = r.get(i).cloned().unwrap_or_default();
                             row.col(|ui| {
                                 let shown = if i == 0 {
@@ -854,6 +959,13 @@ impl eframe::App for App {
                                     ui.label(shown).on_hover_text(v);
                                 }
                             });
+                            if n == 0 {
+                                row.col(|ui| {
+                                    if let Some(t) = secs {
+                                        ui.label(format!("{t:.1} s"));
+                                    }
+                                });
+                            }
                         }
                     });
                 });

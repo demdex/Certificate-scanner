@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 csv = "1.4.0"
 eframe = "0.38.0"
 egui_extras = "0.38.0"
