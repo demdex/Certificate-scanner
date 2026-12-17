@@ -219,3 +219,48 @@ fn serial_match_needs_agreeing_registration() {
     b.registration_number.clear(); // unreadable: trust the serial
     assert!(same_certificate(&a.registration_number, &b.registration_number));
 }
+
+#[test]
+fn recheck_after_corrections() {
+    let c = parse(&fixture("csec_photo_tesseract.txt"));
+    let mut h = vec!["file".to_string(), "batch".to_string()];
+    h.extend(header(Layout::PerSubject));
+    let mut rows: Vec<Vec<String>> = rows(&c, Layout::PerSubject)
+        .into_iter()
+        .map(|mut r| { r.insert(0, "Box 1".into()); r.insert(0, "a.jpg".into()); r })
+        .collect();
+    assert_ne!(recheck(&h, &rows).status, "ok");
+    // A person types in the missing details and fixes the subjects
+    let ix = |n: &str| h.iter().position(|x| x == n).unwrap();
+    for r in &mut rows {
+        r[ix("candidate_name")] = "JANE DOE".into();
+        r[ix("date_of_birth")] = "1993-04-10".into();
+        r[ix("registration_number")] = "0900499999".into();
+        r[ix("sitting")] = "JUNE 2010".into();
+        r[ix("exam_year")] = "2010".into();
+        r[ix("subjects_expected")] = "".into();
+    }
+    for r in &mut rows {
+        let s = r[ix("subject")].clone();
+        let (good, _) = standard_subject(&s);
+        r[ix("subject")] = if good.starts_with("ENGLIS") { "ENGLISH B".into() } else if is_known_subject(&good) { good } else { "PHYSICS".into() };
+        if r[ix("grade")].is_empty() { r[ix("grade")] = "TWO".into(); }
+    }
+    let n = rows.len();
+    for r in &mut rows { r[ix("subjects_expected")] = (n + 1).to_string(); } // includes a Double Award
+    let re = recheck(&h, &rows);
+    assert_eq!(re.status, "ok", "{}", re.status);
+    assert_eq!(re.found, n + 1);
+
+    // Per-certificate layout: the subjects column is parsed back
+    let mut hc = vec!["file".to_string(), "batch".to_string()];
+    hc.extend(header(Layout::PerCertificate));
+    let a = parse(&fixture("cape_clean.txt"));
+    let rc: Vec<Vec<String>> = rows_with(&a, Layout::PerCertificate);
+    let re = recheck(&hc, &rc);
+    assert_eq!((re.status.as_str(), re.found, re.passes), ("ok", 3, 3));
+}
+
+fn rows_with(c: &Certificate, l: Layout) -> Vec<Vec<String>> {
+    rows(c, l).into_iter().map(|mut r| { r.insert(0, "Box 1".into()); r.insert(0, "b.jpg".into()); r }).collect()
+}

@@ -44,6 +44,8 @@ On Mac or Linux, run `bash scripts/make-portable.sh` instead.
    - *Add full OCR text column:* puts everything the OCR read into the CSV.
    - *Save OCR text files:* writes `ocr_text\*.txt` next to the CSV. These help when tuning the field rules.
    - *Field rules:* uses `fields.toml` beside the app if it's there, otherwise the built-in rules. *Choose…* lets you pick another rules file.
+   - *Box / batch:* type the box or batch label (e.g. `Box 03`) before you start a box. It goes into the **batch** column of every row, so any certificate can be traced back to the box it came from.
+   - *Chime when a certificate is flagged:* plays a short Windows sound when a certificate needs checking, so you notice without watching the screen.
 3. **Save CSV to:** defaults to `certificates.csv` in the first folder you added.
 4. Press **Scan certificates**. Rows appear as each certificate is read, and the CSV is saved as it goes, so a crash or *Stop* keeps what's done. When it finishes, use **Open CSV** or **Open folder**.
 
@@ -71,6 +73,26 @@ To watch a folder, add it, tick **Keep watching folders for new scans**, then pr
 - **Read time vs. per hour:** *read time* is how long one certificate takes. *Certificates per hour* counts only time spent working, not time spent waiting for new scans, and includes the effect of reading several at once.
 
 The **status** column shows `ok`, `missing: <fields>` or `error: …`. Sort or filter on it to find the certificates that need checking by hand.
+
+### Checking and correcting certificates
+
+- **One line per certificate:** the table shows one row per certificate. Click ▸ to see its subjects and grades.
+- **Colours:** green is ok, amber needs checking, blue is a duplicate, red couldn't be read.
+- **Filters:** *All*, *Needs checking*, *Duplicates*, *Errors* and *Checked*, each with a count.
+- **Search:** the box above the table searches by name, serial or registration number. Press `/` or Ctrl+F to jump to it.
+- **Alerts:** a flagged certificate also pops up at the top with a **Review** button.
+- **Review panel:** click any row to open it on the right, with the scan and a note on what to check. Fix the fields or grades there, add a missing subject or remove a wrong one.
+- **Mark checked:** saves your corrections into the CSV, in the same place as before, and sets the status to `ok (checked)`. A duplicate you've looked at becomes `duplicate of … (reviewed)`. This works while a scan is running too. The timing log records each check, including what the status was before.
+- **Next to check:** moves to the next certificate that still needs checking.
+- **Keyboard:** ↑ and ↓ move between certificates. **Esc** closes the panel. **F5** starts a scan, and Esc stops it when no panel is open.
+
+### Themes and settings
+
+- **Theme:** the top-right menu switches between *Auto* (follows Windows), *Light* and *Dark*.
+- **Settings:** your folders and options are saved in `settings.json` beside the app and come back the next time you open it.
+- **Today counter:** the number beside *today* shows how many certificates have been read today. Failed reads aren't counted.
+
+> **Upgrading from an earlier version:** the CSV now has a **batch** column after **file**. A CSV made by an earlier version has different columns, so the app asks for a new CSV name rather than mixing the two. Use a new name (e.g. `certificates-2.csv`). You can combine the two files in Excel afterwards.
 
 ## CXC certificates (CSEC and CAPE)
 

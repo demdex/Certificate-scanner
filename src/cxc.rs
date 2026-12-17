@@ -747,6 +747,69 @@ fn read_subjects(lines: &[String], c: &mut Certificate) {
     }
 }
 
+// ----- re-checking a corrected certificate -----
+
+/// Status and counts of a certificate rebuilt from its CSV rows (after a person corrects them).
+pub struct Recheck {
+    pub status: String,
+    pub found: usize,
+    pub passes: usize,
+}
+
+/// Re-run the checks on CSV rows written by `rows` (with the leading file/batch columns).
+pub fn recheck(header: &[String], rows: &[Vec<String>]) -> Recheck {
+    let col = |r: &Vec<String>, n: &str| {
+        header.iter().position(|h| h == n).and_then(|i| r.get(i)).map(|s| s.trim().to_string()).unwrap_or_default()
+    };
+    let mut c = Certificate::default();
+    if let Some(r) = rows.first() {
+        c.exam = match col(r, "exam").to_uppercase().as_str() {
+            "CSEC" => Exam::Csec,
+            "CAPE" => Exam::Cape,
+            _ => Exam::Unknown,
+        };
+        c.candidate_name = col(r, "candidate_name");
+        c.date_of_birth = col(r, "date_of_birth");
+        c.registration_number = col(r, "registration_number");
+        c.sitting = col(r, "sitting");
+        c.exam_year = col(r, "exam_year");
+        if c.exam_year.is_empty() {
+            c.exam_year = YEAR_RE.captures(&c.sitting).map(|m| m[1].to_string()).unwrap_or_default();
+        }
+        c.subjects_expected = col(r, "subjects_expected").parse().ok();
+    }
+    let subject = |name: String, level: String, grade: String| {
+        let grade_num = grade_of(&grade, true);
+        Subject { recognised: is_known_subject(&name), name, level, grade, grade_num, ..Default::default() }
+    };
+    if header.iter().any(|h| h == "subject") {
+        for r in rows {
+            let name = col(r, "subject").to_uppercase();
+            let grade = { let g = col(r, "grade"); if g.is_empty() { col(r, "grade_num") } else { g } };
+            if name.is_empty() && grade.is_empty() {
+                continue;
+            }
+            c.subjects.push(subject(name, col(r, "level").to_uppercase(), grade));
+        }
+    } else if let Some(r) = rows.first() {
+        // "BIOLOGY (GENERAL) 3 | CHEMISTRY (GENERAL) 3"
+        for part in col(r, "subjects").split('|').map(str::trim).filter(|p| !p.is_empty()) {
+            let (rest, grade) = part.rsplit_once(' ').unwrap_or((part, ""));
+            let (name, level) = match rest.rfind(" (") {
+                Some(i) => (rest[..i].trim(), rest[i + 2..].trim_end_matches(')').trim()),
+                None => (rest.trim(), ""),
+            };
+            c.subjects.push(subject(name.to_uppercase(), level.to_uppercase(), grade.to_string()));
+        }
+    }
+    Recheck { status: c.status(), found: c.subject_count(), passes: c.passes() }
+}
+
+fn is_known_subject(name: &str) -> bool {
+    let key = subject_key(name);
+    SUBJECTS.iter().any(|s| *s == key) || EXTRA_SUBJECTS.iter().any(|s| *s == key)
+}
+
 // ----- subject names -----
 
 const SUBJECTS: &[&str] = &[

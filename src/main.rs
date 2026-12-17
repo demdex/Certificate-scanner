@@ -1,461 +1,270 @@
-//! cert2csv — desktop app: scan certificates with OCRia-nano-1.5, export to CSV.
+//! Certificate Scanner — desktop app: scan certificates with OCRia-nano-1.5, export to CSV.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod core;
 mod cxc;
+mod job;
+mod settings;
 mod timing;
 
+use crate::core::{Engine, app_dir, compile_rules};
+use crate::job::{Cmd, JobSettings, Mode, Msg, replace_file_rows, run_job};
+use crate::settings::Settings;
 use crate::timing::{TimingLog, fmt_duration};
-use crate::core::{CompiledRule, Engine, FolderWatcher, app_dir, collect_files, compile_rules, existing_csv, extract};
-use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
-use eframe::egui;
+use eframe::egui::{self, Color32, RichText, Theme};
 use egui_extras::{Column, TableBuilder};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Certificate Scanner — OCRia-nano-1.5")
-            .with_inner_size([980.0, 720.0])
-            .with_min_inner_size([720.0, 520.0])
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([820.0, 560.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
         "cert2csv",
         options,
-        Box::new(|_cc| Ok(Box::new(App::new()))),
+        Box::new(|cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            apply_accent(&cc.egui_ctx);
+            Ok(Box::new(App::new()))
+        }),
     )
 }
 
-// ---------- background job ----------
+// ---------- look ----------
 
-/// What kind of certificate is being read.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    /// CXC CSEC / CAPE result slips, with the chosen CSV layout
-    Cxc(cxc::Layout),
-    /// Generic certificates, fields from fields.toml
-    Custom,
-}
+const ACCENT_LIGHT: Color32 = Color32::from_rgb(0x1f, 0x6f, 0xe0);
+const ACCENT_DARK: Color32 = Color32::from_rgb(0x4c, 0x94, 0xf0);
 
-enum Msg {
-    Header(Vec<String>),
-    /// Rows already in the CSV from earlier runs (shown, not re-scanned)
-    Existing(Vec<Vec<String>>),
-    /// More files queued for OCR
-    Queued(usize),
-    /// All CSV rows produced from one file
-    Rows { rows: Vec<Vec<String>>, log: String, file: String, secs: f64 },
-    /// Watching: idle, waiting for new scans
-    Watching { folders: usize },
-    Finished { ok: usize, failed: usize, cancelled: bool },
-    Fatal(String),
-}
-
-struct JobSettings {
-    inputs: Vec<PathBuf>,
-    recursive: bool,
-    raw_text: bool,
-    dump_text: bool,
-    dpi: Option<u32>,
-    rules_src: String,
-    mode: Mode,
-    output: PathBuf,
-    engine: Engine,
-    watch: bool,
-    skip_known: bool,
-    /// How many certificates are OCR'd at the same time
-    workers: usize,
-}
-
-const POLL_EVERY: Duration = Duration::from_secs(2);
-
-fn run_job(s: JobSettings, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
-    if let Err(e) = run_job_inner(&s, &tx, &cancel) {
-        let _ = tx.send(Msg::Fatal(format!("{e:#}")));
+/// Blue accent for both themes: selections, links, hover outlines.
+fn apply_accent(ctx: &egui::Context) {
+    for (theme, acc) in [(Theme::Light, ACCENT_LIGHT), (Theme::Dark, ACCENT_DARK)] {
+        ctx.style_mut_of(theme, |s| {
+            s.visuals.selection.bg_fill = acc;
+            s.visuals.selection.stroke.color = Color32::WHITE;
+            s.visuals.hyperlink_color = acc;
+            s.visuals.widgets.hovered.bg_stroke.color = acc;
+            s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        });
     }
 }
 
-struct Scanner<'a> {
-    s: &'a JobSettings,
-    rules: Vec<CompiledRule>,
-    header: Vec<String>,
-    wtr: csv::Writer<std::fs::File>,
-    text_dir: PathBuf,
-    timing: TimingLog,
-    started: Instant,
-    ocr_secs: f64,
-    /// Certificates already in the CSV: duplicate key -> (file it first came from, registration number)
-    seen: HashMap<String, (String, String)>,
-    ok: usize,
-    failed: usize,
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Ok,
+    Flag,
+    Dup,
+    Err,
 }
 
-impl Scanner<'_> {
-    /// Turn one file's OCR result into CSV rows and write them.
-    fn handle(&mut self, file: &Path, ocr: anyhow::Result<String>, secs: f64, tx: &Sender<Msg>) -> anyhow::Result<()> {
-        let s = self.s;
-        let name = file.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let path = file.display().to_string();
-        let (rows, log) = match ocr {
-            Ok(text) => {
-                if s.dump_text {
-                    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-                    let _ = std::fs::write(self.text_dir.join(format!("{stem}.txt")), &text);
-                }
-                let mut rows = self.extract_rows(&text, file);
-                for r in &mut rows {
-                    r.insert(0, path.clone());
-                    if s.raw_text {
-                        r.push(text.clone());
-                    }
-                }
-                self.ok += 1;
-                (rows, format!("✔ {name}"))
-            }
-            Err(e) => {
-                // One row: file name + error in the status column
-                let mut r = vec![String::new(); self.header.len()];
-                r[0] = path.clone();
-                if let Some(i) = self.header.iter().position(|h| h == "status") {
-                    r[i] = format!("error: {e:#}");
-                }
-                self.failed += 1;
-                (vec![r], format!("✖ {name}: {e:#}"))
-            }
-        };
-        for r in &rows {
-            self.wtr.write_record(r)?;
-        }
-        self.wtr.flush()?;
-        // Timing log: one line per certificate, with its result
-        let status_i = self.header.iter().position(|h| h == "status");
-        let result = status_i.and_then(|i| rows.first().and_then(|r| r.get(i))).cloned().unwrap_or_default();
-        self.timing.event("scanned", &path, Some(secs), &result);
-        self.ocr_secs += secs;
-        let _ = tx.send(Msg::Rows { rows, log, file: path, secs });
-        Ok(())
-    }
-
-    /// Rows for one certificate's OCR text, without the file/raw_text columns.
-    fn extract_rows(&mut self, text: &str, file: &Path) -> Vec<Vec<String>> {
-        match self.s.mode {
-            Mode::Cxc(layout) => {
-                let cert = cxc::parse(text);
-                let mut rows = cxc::rows(&cert, layout);
-                if let Some(key) = cert.dup_key() {
-                    let path = file.display().to_string();
-                    match self.seen.get(&key) {
-                        Some((first, reg)) if *first != path && cxc::same_certificate(reg, &cert.registration_number) => {
-                            let name = Path::new(first).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(first.clone());
-                            cxc::mark_duplicate(&mut rows, &name);
-                        }
-                        Some(_) => {}
-                        None => {
-                            self.seen.insert(key, (path, cert.registration_number.clone()));
-                        }
-                    }
-                }
-                rows
-            }
-            Mode::Custom => {
-                let mut row = Vec::new();
-                let mut missing = Vec::new();
-                for rule in &self.rules {
-                    let v = extract(text, rule).unwrap_or_default();
-                    if v.is_empty() {
-                        missing.push(rule.name.as_str());
-                    }
-                    row.push(v);
-                }
-                row.push(if missing.is_empty() { "ok".into() } else { format!("missing: {}", missing.join(", ")) });
-                vec![row]
-            }
-        }
-    }
-}
-
-/// Replace a CSV's contents with `header` + `rows` (written to a temp file first).
-fn rewrite_csv(path: &Path, header: &[String], rows: &[Vec<String>]) -> anyhow::Result<()> {
-    let tmp = path.with_extension("csv.tmp");
-    {
-        let mut w = csv::Writer::from_path(&tmp)?;
-        w.write_record(header)?;
-        for r in rows {
-            w.write_record(r)?;
-        }
-        w.flush()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-fn run_job_inner(s: &JobSettings, tx: &Sender<Msg>, cancel: &Arc<AtomicBool>) -> anyhow::Result<()> {
-    let mut header = vec!["file".to_string()];
-    let rules: Vec<CompiledRule> = match s.mode {
-        Mode::Cxc(layout) => {
-            header.extend(cxc::header(layout));
-            Vec::new()
-        }
-        Mode::Custom => {
-            let rules = compile_rules(&s.rules_src)?;
-            header.extend(rules.iter().map(|r| r.name.clone()));
-            header.push("status".into());
-            rules
-        }
-    };
-    if s.raw_text {
-        header.push("raw_text".into());
-    }
-    let _ = tx.send(Msg::Header(header.clone()));
-
-    // Earlier results in the same CSV: keep them and don't scan those files again
-    let mut existing = if s.skip_known { existing_csv(&s.output, &header)? } else { None };
-
-    // Files that failed last time are scanned again: drop their old error rows
-    if let Some(rows) = &mut existing {
-        let status_i = header.iter().position(|h| h == "status");
-        let before = rows.len();
-        rows.retain(|r| !status_i.and_then(|i| r.get(i)).is_some_and(|st| st.starts_with("error:")));
-        if rows.len() != before {
-            rewrite_csv(&s.output, &header, rows)
-                .map_err(|e| anyhow::anyhow!("Can't update {} ({e}). Is it open in Excel?", s.output.display()))?;
-        }
-    }
-    let known: HashSet<PathBuf> = existing
-        .iter()
-        .flatten()
-        .filter_map(|r| r.first().map(PathBuf::from))
-        .collect();
-
-    let files: Vec<PathBuf> = collect_files(&s.inputs, s.recursive)
-        .into_iter()
-        .filter(|f| !known.contains(f))
-        .collect();
-    if files.is_empty() && existing.is_none() && !s.watch {
-        anyhow::bail!("No supported certificate files found.");
-    }
-
-    // Certificates already in the CSV, for the duplicate check
-    let mut seen: HashMap<String, (String, String)> = HashMap::new();
-    if matches!(s.mode, Mode::Cxc(_)) {
-        let reg_i = header.iter().position(|h| h == "registration_number");
-        for r in existing.iter().flatten() {
-            if let (Some(key), Some(file)) = (cxc::dup_key_from_row(&header, r), r.first()) {
-                let reg = reg_i.and_then(|i| r.get(i)).cloned().unwrap_or_default();
-                seen.entry(key).or_insert_with(|| (file.clone(), reg));
-            }
-        }
-    }
-
-    let open_err = |e: std::io::Error| anyhow::anyhow!("Can't write {} ({e}). Is it open in Excel?", s.output.display());
-    let wtr = if let Some(rows) = existing {
-        let _ = tx.send(Msg::Existing(rows));
-        let f = std::fs::OpenOptions::new().append(true).open(&s.output).map_err(open_err)?;
-        csv::WriterBuilder::new().has_headers(false).from_writer(f)
+fn kind_of(status: &str) -> Kind {
+    if status == "ok" || status == "ok (checked)" {
+        Kind::Ok
+    } else if status.starts_with("duplicate of") {
+        Kind::Dup
+    } else if status.starts_with("error") {
+        Kind::Err
     } else {
-        let f = std::fs::File::create(&s.output).map_err(open_err)?;
-        let mut w = csv::WriterBuilder::new().has_headers(false).from_writer(f);
-        w.write_record(&header)?;
-        w.flush()?;
-        w
-    };
-
-    let text_dir = s.output.parent().unwrap_or(Path::new(".")).join("ocr_text");
-    if s.dump_text {
-        std::fs::create_dir_all(&text_dir)?;
+        Kind::Flag
     }
-    let mut timing = TimingLog::open(&s.output);
-    let settings = format!(
-        "{} file(s) queued; {} at once; {}; {}",
-        files.len(),
-        s.workers.max(1),
-        s.dpi.map(|d| format!("{d} dpi")).unwrap_or_else(|| "standard dpi".into()),
-        if s.watch { "watching folders" } else { "single pass" }
-    );
-    timing.event("session start", "", None, &settings);
-    let mut sc = Scanner { s, rules, header, wtr, text_dir, timing, started: Instant::now(), ocr_secs: 0.0, seen, ok: 0, failed: 0 };
+}
 
-    // OCR runs in `workers` threads (each a separate engine process). Results come
-    // back here, so writing the CSV, the duplicate check and folder watching all
-    // stay on this one thread.
-    let (work_tx, work_rx) = channel::<PathBuf>();
-    let work_rx = Arc::new(Mutex::new(work_rx));
-    // None = skipped because Stop was pressed (not written, so picked up next time)
-    let (res_tx, res_rx) = channel::<(PathBuf, Option<(anyhow::Result<String>, f64)>)>();
-    let pool: Vec<_> = (0..s.workers.max(1))
-        .map(|_| {
-            let (work_rx, res_tx, engine, dpi) = (work_rx.clone(), res_tx.clone(), s.engine.clone(), s.dpi);
-            let cancel = cancel.clone();
-            std::thread::spawn(move || loop {
-                let next = work_rx.lock().ok().and_then(|rx| rx.recv().ok());
-                let Some(file) = next else { break };
-                // Time from starting to read this certificate to having its text
-                let result = (!cancel.load(Ordering::Relaxed)).then(|| {
-                    let t = Instant::now();
-                    let text = engine.ocr(&file, dpi);
-                    (text, t.elapsed().as_secs_f64())
-                });
-                if res_tx.send((file, result)).is_err() {
-                    break;
-                }
-            })
-        })
-        .collect();
-    drop(res_tx);
+fn is_checked(status: &str) -> bool {
+    status.ends_with("(checked)") || status.ends_with("(reviewed)")
+}
 
-    let mut outstanding = files.len();
-    let _ = tx.send(Msg::Queued(files.len()));
-    for f in &files {
-        work_tx.send(f.clone())?;
-    }
+struct Palette {
+    accent: Color32,
+    accent_bg: Color32,
+    ok: Color32,
+    warn: Color32,
+    bad: Color32,
+    warn_bg: Color32,
+    bad_bg: Color32,
+}
 
-    let mut watcher = s.watch.then(|| {
-        let dirs: Vec<PathBuf> = s.inputs.iter().filter(|p| p.is_dir()).cloned().collect();
-        FolderWatcher::new(dirs, s.recursive, known.into_iter().chain(files.iter().cloned()))
-    });
-    let mut last_poll = Instant::now();
-    let mut told_watching = false;
-
-    loop {
-        match res_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok((file, Some((result, secs)))) => {
-                outstanding -= 1;
-                sc.handle(&file, result, secs, tx)?;
-            }
-            Ok((_, None)) => outstanding -= 1,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+fn palette(ctx: &egui::Context) -> Palette {
+    if ctx.theme() == Theme::Dark {
+        Palette {
+            accent: ACCENT_DARK,
+            accent_bg: Color32::from_rgb(0x1d, 0x31, 0x50),
+            ok: Color32::from_rgb(0x57, 0xc2, 0x83),
+            warn: Color32::from_rgb(0xef, 0xa9, 0x4a),
+            bad: Color32::from_rgb(0xef, 0x6f, 0x63),
+            warn_bg: Color32::from_rgb(0x3a, 0x2a, 0x12),
+            bad_bg: Color32::from_rgb(0x3b, 0x1a, 0x17),
         }
-        let cancelled = cancel.load(Ordering::Relaxed);
-        if outstanding == 0 && (cancelled || watcher.is_none()) {
-            break;
-        }
-        // Watch mode: look for new scans every couple of seconds, even while busy
-        if let Some(w) = watcher.as_mut().filter(|_| !cancelled) {
-            if outstanding == 0 && !told_watching {
-                let _ = tx.send(Msg::Watching { folders: w.dir_count() });
-                told_watching = true;
-            }
-            if last_poll.elapsed() >= POLL_EVERY {
-                last_poll = Instant::now();
-                let new = w.poll();
-                if !new.is_empty() {
-                    let _ = tx.send(Msg::Queued(new.len()));
-                    outstanding += new.len();
-                    told_watching = false;
-                    for f in new {
-                        work_tx.send(f)?;
-                    }
-                }
-            }
-        }
-    }
-    drop(work_tx);
-    for t in pool {
-        let _ = t.join();
-    }
-    let stopped = s.watch || cancel.load(Ordering::Relaxed);
-    let n = sc.ok + sc.failed;
-    let wall = sc.started.elapsed().as_secs_f64();
-    let avg = if n > 0 {
-        format!("; average read time {:.2} s; {:.0} certificates per hour", sc.ocr_secs / n as f64, n as f64 / wall.max(0.001) * 3600.0)
     } else {
-        String::new()
-    };
-    let summary = format!("{} scanned, {} failed in {}{avg}", sc.ok, sc.failed, fmt_duration(sc.started.elapsed()));
-    sc.timing.event(if stopped { "session stopped" } else { "session finished" }, "", Some(sc.started.elapsed().as_secs_f64()), &summary);
-    let _ = tx.send(Msg::Finished { ok: sc.ok, failed: sc.failed, cancelled: stopped });
-    Ok(())
+        Palette {
+            accent: ACCENT_LIGHT,
+            accent_bg: Color32::from_rgb(0xe6, 0xf0, 0xfd),
+            ok: Color32::from_rgb(0x18, 0x80, 0x4a),
+            warn: Color32::from_rgb(0xa8, 0x5d, 0x00),
+            bad: Color32::from_rgb(0xc0, 0x36, 0x2c),
+            warn_bg: Color32::from_rgb(0xff, 0xf4, 0xe5),
+            bad_bg: Color32::from_rgb(0xfd, 0xec, 0xea),
+        }
+    }
+}
+
+impl Palette {
+    fn of(&self, k: Kind) -> Color32 {
+        match k {
+            Kind::Ok => self.ok,
+            Kind::Flag => self.warn,
+            Kind::Dup => self.accent,
+            Kind::Err => self.bad,
+        }
+    }
+}
+
+/// Short sound when a flagged certificate arrives (Windows system sounds).
+fn chime(kind: Kind) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONEXCLAMATION, MB_ICONHAND, MessageBeep};
+        MessageBeep(if kind == Kind::Err { MB_ICONHAND } else { MB_ICONEXCLAMATION });
+    }
+    #[cfg(not(windows))]
+    let _ = kind;
 }
 
 // ---------- app state ----------
 
-struct Job {
+struct JobHandle {
     rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
+    cmds: Sender<Cmd>,
+}
+
+/// One certificate in the table: its CSV rows (one per subject, or one).
+struct Entry {
+    file: String,
+    rows: Vec<Vec<String>>,
+    secs: Option<f64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    All,
+    Check,
+    Dup,
+    Err,
+    Checked,
+}
+
+struct Review {
+    file: String,
+    draft: Vec<Vec<String>>,
+    /// Status before any edits, to keep "duplicate of …"
+    original_status: String,
+    image_uri: Option<String>,
+}
+
+struct Toast {
+    file: String,
+    kind: Kind,
+    text: String,
+    at: Instant,
+}
+
+enum Action {
+    Open(String),
+    Toggle(String),
+}
+
+enum Line {
+    Cert(usize),
+    Sub(usize, usize),
 }
 
 struct App {
     engine: Engine,
     engine_status: Result<String, String>,
-    inputs: Vec<PathBuf>,
-    recursive: bool,
-    raw_text: bool,
-    dump_text: bool,
-    dpi: Option<u32>,
-    fields_path: Option<PathBuf>,
-    mode: Mode,
-    output: Option<PathBuf>,
-    job: Option<Job>,
+    s: Settings,
+    saved: Settings,
+    applied_theme: String,
+    job: Option<JobHandle>,
     total: usize,
     done: usize,
     header: Vec<String>,
-    rows: Vec<Vec<String>>,
-    log: Vec<String>,
+    entries: Vec<Entry>,
+    index: HashMap<String, usize>,
+    fresh_from: usize,
     summary: Option<String>,
     last_output: Option<PathBuf>,
-    watch: bool,
-    skip_known: bool,
-    /// Certificates read at once; None = automatic
-    workers: Option<usize>,
-    /// Some(folders) while idle-watching
     watching: Option<usize>,
-    earlier_rows: usize,
     last_added: Option<String>,
-    /// Processing time per file this session (seconds)
-    file_secs: HashMap<String, f64>,
     last_secs: Option<f64>,
     ocr_secs_total: f64,
-    /// Time spent with certificates waiting or being read (excludes idle watching)
     busy: Duration,
     last_tick: Option<Instant>,
     run_started: Option<Instant>,
+    run_ended: Option<Instant>,
+    filter: Filter,
+    search: String,
+    focus_search: bool,
+    expanded: HashSet<String>,
+    review: Option<Review>,
+    toasts: Vec<Toast>,
 }
 
 impl App {
     fn new() -> Self {
         let engine = Engine::locate();
         let engine_status = engine.check().map_err(|e| format!("{e:#}"));
-        let local_fields = app_dir().join("fields.toml");
-        let inputs: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.exists()).collect();
+        let mut s = Settings::load();
+        if s.fields_path.is_none() {
+            let local = app_dir().join("fields.toml");
+            if local.is_file() {
+                s.fields_path = Some(local);
+            }
+        }
+        // Files dropped on the app's icon
+        for p in std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.exists()) {
+            if !s.inputs.contains(&p) {
+                s.inputs.push(p);
+            }
+        }
         App {
-            inputs,
             engine,
             engine_status,
-            recursive: true,
-            raw_text: false,
-            dump_text: false,
-            dpi: None,
-            fields_path: local_fields.is_file().then_some(local_fields),
-            mode: Mode::Cxc(cxc::Layout::PerSubject),
-            output: None,
+            saved: s.clone(),
+            s,
+            applied_theme: String::new(),
             job: None,
             total: 0,
             done: 0,
             header: Vec::new(),
-            rows: Vec::new(),
-            log: Vec::new(),
+            entries: Vec::new(),
+            index: HashMap::new(),
+            fresh_from: 0,
             summary: None,
             last_output: None,
-            watch: false,
-            skip_known: true,
-            workers: None,
             watching: None,
-            earlier_rows: 0,
             last_added: None,
-            file_secs: HashMap::new(),
             last_secs: None,
             ocr_secs_total: 0.0,
             busy: Duration::ZERO,
             last_tick: None,
             run_started: None,
+            run_ended: None,
+            filter: Filter::All,
+            search: String::new(),
+            focus_search: false,
+            expanded: HashSet::new(),
+            review: None,
+            toasts: Vec::new(),
         }
     }
 
@@ -463,77 +272,39 @@ impl App {
         self.job.is_some()
     }
 
-    fn start(&mut self) {
-        let rules_src = match self.fields_path.as_ref().filter(|_| self.mode == Mode::Custom) {
-            Some(p) => match std::fs::read_to_string(p) {
-                Ok(s) => s,
-                Err(e) => {
-                    self.summary = Some(format!("Can't read field rules: {e}"));
-                    return;
-                }
-            },
-            None => core::DEFAULT_FIELDS.to_string(),
-        };
-        if self.mode == Mode::Custom && let Err(e) = compile_rules(&rules_src) {
-            self.summary = Some(format!("Field rules problem: {e:#}"));
-            return;
+    fn mode(&self) -> Mode {
+        if self.s.cxc {
+            Mode::Cxc(if self.s.per_subject { cxc::Layout::PerSubject } else { cxc::Layout::PerCertificate })
+        } else {
+            Mode::Custom
         }
-        let output = match self.output.clone().or_else(|| self.default_output()).or_else(|| self.ask_output()) {
-            Some(o) => o,
-            None => return,
-        };
-        self.output = Some(output.clone());
+    }
 
-        let (tx, rx) = channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let settings = JobSettings {
-            inputs: self.inputs.clone(),
-            recursive: self.recursive,
-            raw_text: self.raw_text,
-            dump_text: self.dump_text,
-            dpi: self.dpi,
-            rules_src,
-            mode: self.mode,
-            output: output.clone(),
-            engine: self.engine.clone(),
-            watch: self.watch && self.inputs.iter().any(|p| p.is_dir()),
-            skip_known: self.skip_known,
-            workers: self.workers.unwrap_or_else(auto_workers),
-        };
-        let c = cancel.clone();
-        std::thread::spawn(move || run_job(settings, tx, c));
+    fn col(&self, name: &str) -> Option<usize> {
+        self.header.iter().position(|h| h == name)
+    }
 
-        self.job = Some(Job { rx, cancel });
-        self.total = 0;
-        self.done = 0;
-        self.rows.clear();
-        self.header.clear();
-        self.log.clear();
-        self.summary = None;
-        self.watching = None;
-        self.earlier_rows = 0;
-        self.last_added = None;
-        self.file_secs.clear();
-        self.last_secs = None;
-        self.ocr_secs_total = 0.0;
-        self.busy = Duration::ZERO;
-        self.last_tick = Some(Instant::now());
-        self.run_started = Some(Instant::now());
-        self.last_output = Some(output);
+    fn cell<'a>(&self, e: &'a Entry, name: &str) -> &'a str {
+        self.col(name).and_then(|i| e.rows.first().and_then(|r| r.get(i))).map(String::as_str).unwrap_or("")
+    }
+
+    fn status<'a>(&self, e: &'a Entry) -> &'a str {
+        self.cell(e, "status")
+    }
+
+    fn workers(&self) -> usize {
+        self.s.workers.unwrap_or_else(auto_workers)
     }
 
     fn default_output(&self) -> Option<PathBuf> {
-        let first = self.inputs.first()?;
+        let first = self.s.inputs.first()?;
         let dir = if first.is_dir() { first.clone() } else { first.parent()?.to_path_buf() };
         Some(dir.join("certificates.csv"))
     }
 
     fn ask_output(&self) -> Option<PathBuf> {
-        let mut d = rfd::FileDialog::new()
-            .add_filter("CSV", &["csv"])
-            .set_file_name("certificates.csv");
-        if let Some(first) = self.inputs.first() {
-            let dir = if first.is_dir() { first.clone() } else { first.parent()?.to_path_buf() };
+        let mut d = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("certificates.csv");
+        if let Some(dir) = self.default_output().and_then(|p| p.parent().map(Path::to_path_buf)) {
             d = d.set_directory(dir);
         }
         d.save_file().map(|mut p| {
@@ -544,6 +315,90 @@ impl App {
         })
     }
 
+    fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for p in paths {
+            if !self.s.inputs.contains(&p) {
+                self.s.inputs.push(p);
+            }
+        }
+    }
+
+    fn has_folder(&self) -> bool {
+        self.s.inputs.iter().any(|p| p.is_dir())
+    }
+
+    // ----- starting and following a scan -----
+
+    fn start(&mut self) {
+        if self.running() || self.s.inputs.is_empty() || self.engine_status.is_err() {
+            return;
+        }
+        let rules_src = match self.s.fields_path.as_ref().filter(|_| !self.s.cxc) {
+            Some(p) => match std::fs::read_to_string(p) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.summary = Some(format!("Can't read field rules: {e}"));
+                    return;
+                }
+            },
+            None => core::DEFAULT_FIELDS.to_string(),
+        };
+        if !self.s.cxc {
+            if let Err(e) = compile_rules(&rules_src) {
+                self.summary = Some(format!("Field rules problem: {e:#}"));
+                return;
+            }
+        }
+        let Some(output) = self.s.output.clone().or_else(|| self.default_output()).or_else(|| self.ask_output()) else {
+            return;
+        };
+        let (tx, rx) = channel();
+        let (cmd_tx, cmd_rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let settings = JobSettings {
+            inputs: self.s.inputs.clone(),
+            recursive: self.s.recursive,
+            raw_text: self.s.raw_text,
+            dump_text: self.s.dump_text,
+            dpi: self.s.dpi,
+            rules_src,
+            mode: self.mode(),
+            output: output.clone(),
+            engine: self.engine.clone(),
+            watch: self.s.watch && self.has_folder(),
+            skip_known: self.s.skip_known,
+            workers: self.workers(),
+            batch: self.s.batch.trim().to_string(),
+        };
+        let c = cancel.clone();
+        std::thread::spawn(move || run_job(settings, tx, c, cmd_rx));
+        self.job = Some(JobHandle { rx, cancel, cmds: cmd_tx });
+        self.total = 0;
+        self.done = 0;
+        self.header.clear();
+        self.entries.clear();
+        self.index.clear();
+        self.fresh_from = 0;
+        self.summary = None;
+        self.watching = None;
+        self.last_added = None;
+        self.last_secs = None;
+        self.ocr_secs_total = 0.0;
+        self.busy = Duration::ZERO;
+        self.last_tick = Some(Instant::now());
+        self.run_started = Some(Instant::now());
+        self.run_ended = None;
+        self.review = None;
+        self.toasts.clear();
+        self.last_output = Some(output);
+    }
+
+    fn stop(&mut self) {
+        if let Some(j) = &self.job {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
         if let Some(last) = self.last_tick {
@@ -552,32 +407,72 @@ impl App {
             }
         }
         self.last_tick = Some(now);
+        self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(12));
+    }
+
+    fn push_entry(&mut self, file: String, rows: Vec<Vec<String>>, secs: Option<f64>) {
+        if let Some(&i) = self.index.get(&file) {
+            self.entries[i].rows = rows;
+            self.entries[i].secs = secs;
+        } else {
+            self.index.insert(file.clone(), self.entries.len());
+            self.entries.push(Entry { file, rows, secs });
+        }
     }
 
     fn poll(&mut self) {
         let Some(job) = &self.job else { return };
+        let mut msgs = Vec::new();
+        while let Ok(m) = job.rx.try_recv() {
+            msgs.push(m);
+        }
         let mut finished = false;
-        while let Ok(msg) = job.rx.try_recv() {
+        for msg in msgs {
             match msg {
                 Msg::Header(h) => self.header = h,
                 Msg::Existing(rows) => {
-                    self.earlier_rows = rows.len();
-                    self.rows.extend(rows);
+                    // Group earlier rows by file, keeping their order
+                    let mut grouped: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+                    for r in rows {
+                        let f = r.first().cloned().unwrap_or_default();
+                        match grouped.last_mut() {
+                            Some((g, v)) if *g == f => v.push(r),
+                            _ => grouped.push((f, vec![r])),
+                        }
+                    }
+                    for (f, rows) in grouped {
+                        self.push_entry(f, rows, None);
+                    }
+                    self.fresh_from = self.entries.len();
                 }
                 Msg::Queued(n) => {
                     self.total += n;
                     self.watching = None;
                 }
                 Msg::Watching { folders } => self.watching = Some(folders),
-                Msg::Rows { rows, log, file, secs } => {
+                Msg::Rows { rows, file, secs, .. } => {
                     self.done += 1;
-                    self.file_secs.insert(file, secs);
                     self.last_secs = Some(secs);
                     self.ocr_secs_total += secs;
-                    self.last_added = rows.first().and_then(|r| r.first()).and_then(|f| Path::new(f).file_name()).map(|n| n.to_string_lossy().to_string());
-                    self.rows.extend(rows);
-                    self.log.push(log);
+                    self.last_added = Path::new(&file).file_name().map(|n| n.to_string_lossy().to_string());
+                    self.push_entry(file.clone(), rows, Some(secs));
+                    let i = self.index[&file];
+                    let st = self.status(&self.entries[i]).to_string();
+                    let k = kind_of(&st);
+                    // Only certificates that were actually read count towards today's total.
+                    if k != Kind::Err {
+                        self.s.count_today();
+                    }
+                    if k != Kind::Ok {
+                        let name = Path::new(&file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(file.clone());
+                        self.toasts.insert(0, Toast { file, kind: k, text: format!("{name}: {}", st.trim_start_matches("error: ")), at: Instant::now() });
+                        self.toasts.truncate(3);
+                        if self.s.chime {
+                            chime(k);
+                        }
+                    }
                 }
+                Msg::Notice(n) => self.summary = Some(n),
                 Msg::Finished { ok, failed, cancelled } => {
                     self.watching = None;
                     let what = if cancelled { "Stopped" } else { "Finished" };
@@ -598,20 +493,157 @@ impl App {
         }
         if finished {
             self.job = None;
+            self.run_ended = Some(Instant::now());
         }
     }
 
-    fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        for p in paths {
-            if !self.inputs.contains(&p) {
-                self.inputs.push(p);
+    // ----- filters and review -----
+
+    fn needs_check(&self, e: &Entry) -> bool {
+        matches!(kind_of(self.status(e)), Kind::Flag | Kind::Err)
+    }
+
+    fn in_filter(&self, e: &Entry, f: Filter) -> bool {
+        let st = self.status(e);
+        match f {
+            Filter::All => true,
+            Filter::Check => kind_of(st) == Kind::Flag,
+            Filter::Dup => kind_of(st) == Kind::Dup,
+            Filter::Err => kind_of(st) == Kind::Err,
+            Filter::Checked => is_checked(st),
+        }
+    }
+
+    fn matches_search(&self, e: &Entry) -> bool {
+        let q = self.search.trim().to_uppercase();
+        if q.is_empty() {
+            return true;
+        }
+        e.file.to_uppercase().contains(&q)
+            || ["candidate_name", "certificate_serial", "registration_number", "ucn", "candidate_code"]
+                .iter()
+                .any(|c| self.cell(e, c).to_uppercase().contains(&q))
+    }
+
+    fn visible(&self) -> Vec<usize> {
+        (0..self.entries.len())
+            .filter(|&i| self.in_filter(&self.entries[i], self.filter) && self.matches_search(&self.entries[i]))
+            .collect()
+    }
+
+    fn open_review(&mut self, ctx: &egui::Context, file: &str) {
+        if let Some(uri) = self.review.as_ref().and_then(|r| r.image_uri.clone()) {
+            ctx.forget_image(&uri);
+        }
+        let Some(&i) = self.index.get(file) else { return };
+        let e = &self.entries[i];
+        let path = Path::new(&e.file);
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+        let image_uri = (ext != "pdf" && path.is_file()).then(|| format!("file://{}", e.file.replace('\\', "/")));
+        self.review = Some(Review {
+            file: e.file.clone(),
+            draft: e.rows.clone(),
+            original_status: self.status(e).to_string(),
+            image_uri,
+        });
+    }
+
+    fn step_review(&mut self, ctx: &egui::Context, d: isize) {
+        let Some(r) = &self.review else { return };
+        let vis = self.visible();
+        let pos = vis.iter().position(|&i| self.entries[i].file == r.file);
+        let next = pos.map(|p| p as isize + d).filter(|&p| p >= 0 && (p as usize) < vis.len());
+        if let Some(p) = next {
+            let f = self.entries[vis[p as usize]].file.clone();
+            self.open_review(ctx, &f);
+        }
+    }
+
+    /// Open the next certificate that needs checking, after the current one. False if none.
+    fn next_to_check(&mut self, ctx: &egui::Context, from: Option<&str>) -> bool {
+        let n = self.entries.len();
+        if n == 0 {
+            return false;
+        }
+        let start = from.and_then(|f| self.index.get(f).copied()).unwrap_or(n - 1);
+        let found = (1..=n).map(|k| (start + k) % n).find(|&i| self.needs_check(&self.entries[i]));
+        match found {
+            Some(i) => {
+                let f = self.entries[i].file.clone();
+                self.open_review(ctx, &f);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Re-run the checks on the draft and write the status (and counts) into it.
+    fn recheck_draft(&mut self) {
+        if self.col("exam").is_none() {
+            return; // fields.toml mode: no automatic checks
+        }
+        let header = self.header.clone();
+        let Some(r) = &mut self.review else { return };
+        let re = cxc::recheck(&header, &r.draft);
+        let dup = r
+            .original_status
+            .starts_with("duplicate of")
+            .then(|| r.original_status.split(';').next().unwrap_or("").trim_end_matches(" (reviewed)").to_string());
+        let status = match dup {
+            Some(d) if re.status == "ok" => d,
+            Some(d) => format!("{d}; {}", re.status),
+            None => re.status,
+        };
+        let mut set = |name: &str, v: &str| {
+            if let Some(i) = header.iter().position(|h| h == name) {
+                for row in r.draft.iter_mut() {
+                    if let Some(c) = row.get_mut(i) {
+                        *c = v.to_string();
+                    }
+                }
+            }
+        };
+        set("status", &status);
+        set("subjects_found", &re.found.to_string());
+        set("passes", &re.passes.to_string());
+    }
+
+    /// Save the reviewed certificate into the CSV, marked checked, then open the next to check.
+    fn mark_checked(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.review.take() else { return };
+        let mut rows = r.draft;
+        let current = self.col("status").and_then(|i| rows.first().and_then(|x| x.get(i))).cloned().unwrap_or_default();
+        let status = if current.starts_with("duplicate of") {
+            format!("{} (reviewed)", current.split(';').next().unwrap_or("").trim_end_matches(" (reviewed)"))
+        } else {
+            "ok (checked)".to_string()
+        };
+        if let Some(i) = self.col("status") {
+            for row in &mut rows {
+                if let Some(c) = row.get_mut(i) {
+                    *c = status.clone();
+                }
             }
         }
+        let note = format!("{status} (was: {})", r.original_status);
+        if let Some(&i) = self.index.get(&r.file) {
+            self.entries[i].rows = rows.clone();
+        }
+        if let Some(j) = &self.job {
+            let _ = j.cmds.send(Cmd::Replace { file: r.file.clone(), rows, note });
+        } else if let Some(out) = &self.last_output {
+            match replace_file_rows(out, &self.header, &r.file, &rows) {
+                Ok(()) => TimingLog::open(out).event("checked", &r.file, None, &note),
+                Err(e) => self.summary = Some(format!("Couldn't save the correction ({e:#}). Is the CSV open in Excel?")),
+            }
+        }
+        if let Some(uri) = &r.image_uri {
+            ctx.forget_image(uri);
+        }
+        self.next_to_check(ctx, Some(&r.file));
     }
 }
 
-/// One fewer than the processor cores (keeps the PC responsive), at most 4:
-/// each one is a separate OCR engine using its own memory.
 fn auto_workers() -> usize {
     std::thread::available_parallelism().map(|n| n.get().saturating_sub(1)).unwrap_or(1).clamp(1, 4)
 }
@@ -628,37 +660,123 @@ fn open_path(p: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(p).spawn();
 }
 
+fn file_name(p: &str) -> String {
+    Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string())
+}
+
+const GRADES: [&str; 8] = ["—", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN"];
+
 // ---------- UI ----------
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        if self.applied_theme != self.s.theme {
+            ctx.set_theme(match self.s.theme.as_str() {
+                "light" => egui::ThemePreference::Light,
+                "dark" => egui::ThemePreference::Dark,
+                _ => egui::ThemePreference::System,
+            });
+            self.applied_theme = self.s.theme.clone();
+        }
+        let pal = palette(&ctx);
+
         self.tick();
         self.poll();
-        if self.running() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        if self.running() || !self.toasts.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
         // Drag-and-drop files/folders onto the window
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| Some(f.path().to_path_buf())).collect());
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() && !self.running() {
             self.add_paths(dropped);
         }
 
+        // Shortcuts: F5 scan · Esc stop / close review · / or Ctrl+F search · ↑↓ in review
+        let typing = ctx.egui_wants_keyboard_input();
+        let (f5, esc, slash, ctrl_f, up, down) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::F5),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Slash),
+                i.modifiers.command && i.key_pressed(egui::Key::F),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+            )
+        });
+        if f5 {
+            self.start();
+        }
+        if esc {
+            if let Some(uri) = self.review.take().and_then(|r| r.image_uri) {
+                ctx.forget_image(&uri);
+            } else {
+                self.stop();
+            }
+        }
+        if (slash && !typing) || ctrl_f {
+            self.focus_search = true;
+        }
+        if self.review.is_some() && !typing && (up || down) {
+            self.step_review(&ctx, if up { -1 } else { 1 });
+        }
+
+        self.top_bar(ui, &pal);
+        self.side_panel(ui, &pal);
+        self.bottom_bar(ui, &pal);
+        if self.review.is_some() {
+            self.review_panel(ui, &ctx, &pal);
+        }
+        self.main_area(ui, &ctx, &pal);
+
+        if self.s != self.saved {
+            self.s.save();
+            self.saved = self.s.clone();
+        }
+    }
+}
+
+impl App {
+    fn top_bar(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.heading("Certificate Scanner");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("theme")
+                        .selected_text(match self.s.theme.as_str() {
+                            "light" => "Theme: Light",
+                            "dark" => "Theme: Dark",
+                            _ => "Theme: Auto",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.s.theme, "auto".to_string(), "Auto (follow Windows)");
+                            ui.selectable_value(&mut self.s.theme, "light".to_string(), "Light");
+                            ui.selectable_value(&mut self.s.theme, "dark".to_string(), "Dark");
+                        });
                     match &self.engine_status {
                         Ok(v) => {
                             let src = if self.engine.portable { "portable engine" } else { "installed engine" };
-                            ui.colored_label(egui::Color32::from_rgb(40, 150, 70), format!("● OCRia-nano ready ({src}, LiteParse {v})"));
+                            ui.colored_label(pal.ok, format!("● OCRia-nano ready ({src}, LiteParse {v})"));
                         }
                         Err(_) => {
-                            ui.colored_label(egui::Color32::from_rgb(200, 60, 50), "● OCR engine not found");
+                            ui.colored_label(pal.bad, "● OCR engine not found");
                         }
                     }
+                    egui::Frame::new()
+                        .fill(pal.accent_bg)
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("today").color(pal.accent));
+                                ui.label(RichText::new(self.s.today_count.to_string()).size(22.0).strong().color(pal.accent));
+                            });
+                        })
+                        .response
+                        .on_hover_text("Certificates read today, across sessions");
                 });
             });
             if let Err(e) = &self.engine_status {
@@ -668,38 +786,38 @@ impl eframe::App for App {
             }
             ui.add_space(6.0);
         });
+    }
 
-        egui::Panel::left("left").resizable(true).default_size(340.0).show(ui, |ui| {
-            ui.add_enabled_ui(!self.running(), |ui| {
-                ui.add_space(8.0);
-                ui.strong("1. Certificates");
-                ui.horizontal(|ui| {
-                    if ui.button("Add files…").clicked() {
-                        if let Some(f) = rfd::FileDialog::new()
-                            .add_filter("Certificates", core::SUPPORTED)
-                            .pick_files()
-                        {
-                            self.add_paths(f);
+    fn side_panel(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        egui::Panel::left("left").resizable(true).default_size(330.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let running = self.running();
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.add_space(8.0);
+                    ui.strong("1. Certificates");
+                    ui.horizontal(|ui| {
+                        if ui.button("Add folder…").clicked() {
+                            if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                                self.add_paths([d]);
+                            }
                         }
-                    }
-                    if ui.button("Add folder…").clicked() {
-                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                            self.add_paths([d]);
+                        if ui.button("Add files…").clicked() {
+                            if let Some(f) = rfd::FileDialog::new().add_filter("Certificates", core::SUPPORTED).pick_files() {
+                                self.add_paths(f);
+                            }
                         }
-                    }
-                    if ui.button("Clear").clicked() {
-                        self.inputs.clear();
-                    }
-                });
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_height(110.0);
-                    ui.set_width(ui.available_width());
-                    if self.inputs.is_empty() {
-                        ui.weak("Drag files or folders here");
-                    }
-                    let mut remove = None;
-                    egui::ScrollArea::vertical().id_salt("inputs").max_height(160.0).show(ui, |ui| {
-                        for (i, p) in self.inputs.iter().enumerate() {
+                        if ui.button("Clear").clicked() {
+                            self.s.inputs.clear();
+                        }
+                    });
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_min_height(70.0);
+                        ui.set_width(ui.available_width());
+                        if self.s.inputs.is_empty() {
+                            ui.weak("Drag files or folders here");
+                        }
+                        let mut remove = None;
+                        for (i, p) in self.s.inputs.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 if ui.small_button("✕").clicked() {
                                     remove = Some(i);
@@ -708,143 +826,148 @@ impl eframe::App for App {
                                 ui.label(format!("{kind}{}", p.display())).on_hover_text(p.display().to_string());
                             });
                         }
+                        if let Some(i) = remove {
+                            self.s.inputs.remove(i);
+                        }
                     });
-                    if let Some(i) = remove {
-                        self.inputs.remove(i);
-                    }
-                });
-                ui.checkbox(&mut self.recursive, "Include sub-folders");
-                let has_dir = self.inputs.iter().any(|p| p.is_dir());
-                ui.add_enabled(has_dir, egui::Checkbox::new(&mut self.watch, "👁 Keep watching folders for new scans"))
-                    .on_hover_text("After scanning what's there, keep checking the folders every 2 seconds and scan any new certificate that appears. Press Stop to end.")
-                    .on_disabled_hover_text("Add a folder (not just files) to watch it.");
-
-                ui.add_space(12.0);
-                ui.strong("2. Options");
-                ui.horizontal(|ui| {
-                    ui.label("Certificate type:");
-                    let is_cxc = matches!(self.mode, Mode::Cxc(_));
-                    egui::ComboBox::from_id_salt("certtype")
-                        .selected_text(if is_cxc { "CXC (CSEC / CAPE)" } else { "Other (fields.toml rules)" })
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(is_cxc, "CXC (CSEC / CAPE)").clicked() && !is_cxc {
-                                self.mode = Mode::Cxc(cxc::Layout::PerSubject);
-                            }
-                            if ui.selectable_label(!is_cxc, "Other (fields.toml rules)").clicked() {
-                                self.mode = Mode::Custom;
-                            }
-                        });
-                });
-                if let Mode::Cxc(layout) = &mut self.mode {
+                    ui.checkbox(&mut self.s.recursive, "Include sub-folders");
+                    let has_dir = self.has_folder();
+                    ui.add_enabled(has_dir, egui::Checkbox::new(&mut self.s.watch, "Keep watching folders for new scans"))
+                        .on_hover_text("After scanning what's there, keep checking the folders every 2 seconds and scan each new certificate. Press Stop to end.")
+                        .on_disabled_hover_text("Add a folder (not just files) to watch it.");
                     ui.horizontal(|ui| {
-                        ui.label("CSV layout:");
-                        egui::ComboBox::from_id_salt("layout")
-                            .selected_text(match layout {
-                                cxc::Layout::PerSubject => "One row per subject",
-                                cxc::Layout::PerCertificate => "One row per certificate",
+                        ui.label("Box / batch");
+                        ui.add(egui::TextEdit::singleline(&mut self.s.batch).hint_text("e.g. Box 03").desired_width(f32::INFINITY))
+                            .on_hover_text("Saved on every row, so each record can be traced to its box.");
+                    });
+
+                    ui.add_space(10.0);
+                    ui.strong("2. Options");
+                    egui::Grid::new("opts").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                        ui.label("Certificates");
+                        egui::ComboBox::from_id_salt("certtype")
+                            .selected_text(if self.s.cxc { "CXC (CSEC / CAPE)" } else { "Other (fields.toml)" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.s.cxc, true, "CXC (CSEC / CAPE)");
+                                ui.selectable_value(&mut self.s.cxc, false, "Other (fields.toml rules)");
+                            });
+                        ui.end_row();
+                        if self.s.cxc {
+                            ui.label("CSV layout");
+                            egui::ComboBox::from_id_salt("layout")
+                                .selected_text(if self.s.per_subject { "One row per subject" } else { "One row per certificate" })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.s.per_subject, true, "One row per subject");
+                                    ui.selectable_value(&mut self.s.per_subject, false, "One row per certificate");
+                                });
+                            ui.end_row();
+                        }
+                        ui.label("Scan quality");
+                        egui::ComboBox::from_id_salt("dpi")
+                            .selected_text(match self.s.dpi {
+                                None => "Standard (250 dpi)",
+                                Some(300) => "High (300 dpi)",
+                                _ => "Very high (400 dpi)",
                             })
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(layout, cxc::Layout::PerSubject, "One row per subject")
-                                    .on_hover_text("Each subject on its own row, with the candidate's details repeated. Best for filtering and pivot tables.");
-                                ui.selectable_value(layout, cxc::Layout::PerCertificate, "One row per certificate")
-                                    .on_hover_text("One row per certificate: subject count, passes, and all subjects and grades in one column.");
+                                ui.selectable_value(&mut self.s.dpi, None, "Standard (250 dpi)");
+                                ui.selectable_value(&mut self.s.dpi, Some(300), "High (300 dpi)");
+                                ui.selectable_value(&mut self.s.dpi, Some(400), "Very high (400 dpi)");
                             });
+                        ui.end_row();
+                        ui.label("Read at once");
+                        let auto = auto_workers();
+                        let label = |w: Option<usize>| match w {
+                            None => format!("Auto ({auto})"),
+                            Some(1) => "1 certificate".to_string(),
+                            Some(n) => format!("{n} certificates"),
+                        };
+                        egui::ComboBox::from_id_salt("workers")
+                            .selected_text(label(self.s.workers))
+                            .show_ui(ui, |ui| {
+                                for w in [None, Some(1), Some(2), Some(3), Some(4), Some(6), Some(8)] {
+                                    ui.selectable_value(&mut self.s.workers, w, label(w));
+                                }
+                            })
+                            .response
+                            .on_hover_text("How many certificates are read side by side. Each uses its own memory: choose 1 or 2 on an older PC.");
+                        ui.end_row();
                     });
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Scan quality:");
-                    egui::ComboBox::from_id_salt("dpi")
-                        .selected_text(match self.dpi {
-                            None => "Standard (250 dpi)",
-                            Some(300) => "High (300 dpi)",
-                            _ => "Very high (400 dpi)",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.dpi, None, "Standard (250 dpi)");
-                            ui.selectable_value(&mut self.dpi, Some(300), "High (300 dpi)");
-                            ui.selectable_value(&mut self.dpi, Some(400), "Very high (400 dpi)");
-                        });
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Read at once:");
-                    let auto = auto_workers();
-                    let label = |w: Option<usize>| match w {
-                        None => format!("Auto ({auto})"),
-                        Some(1) => "1 certificate".to_string(),
-                        Some(n) => format!("{n} certificates"),
-                    };
-                    egui::ComboBox::from_id_salt("workers")
-                        .selected_text(label(self.workers))
-                        .show_ui(ui, |ui| {
-                            for w in [None, Some(1), Some(2), Some(3), Some(4), Some(6), Some(8)] {
-                                ui.selectable_value(&mut self.workers, w, label(w));
+                    ui.checkbox(&mut self.s.chime, "Chime when a certificate is flagged");
+                    ui.checkbox(&mut self.s.dump_text, "Save OCR text files (for tuning)");
+                    ui.checkbox(&mut self.s.raw_text, "Add full OCR text column");
+                    ui.checkbox(&mut self.s.skip_known, "Skip certificates already in the CSV")
+                        .on_hover_text("On: new results are added to the existing CSV. Off: the CSV is replaced.");
+                    if !self.s.cxc {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Field rules:");
+                            match &self.s.fields_path {
+                                Some(p) => {
+                                    ui.label(p.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(p.display().to_string());
+                                }
+                                None => {
+                                    ui.weak("built-in");
+                                }
                             }
-                        })
-                        .response
-                        .on_hover_text("How many certificates are read side by side. Faster for a folder that's already full, or several scanners saving to one folder.\nEach one uses its own memory: on an older or low-memory PC choose 1 or 2.");
+                            if ui.small_button("Choose…").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().add_filter("TOML", &["toml"]).pick_file() {
+                                    self.s.fields_path = Some(p);
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(10.0);
+                    ui.strong("3. Save CSV to");
+                    let out = self.s.output.clone().or_else(|| self.default_output());
+                    ui.label(out.map(|p| p.display().to_string()).unwrap_or_else(|| "(certificates.csv in the first folder)".into()));
+                    ui.horizontal(|ui| {
+                        if ui.button("Choose…").clicked() {
+                            if let Some(p) = self.ask_output() {
+                                self.s.output = Some(p);
+                            }
+                        }
+                        if self.s.output.is_some() && ui.small_button("Use default").clicked() {
+                            self.s.output = None;
+                        }
+                    });
                 });
-                ui.checkbox(&mut self.raw_text, "Add full OCR text column");
-                ui.checkbox(&mut self.dump_text, "Save OCR text files (for tuning rules)");
-                ui.checkbox(&mut self.skip_known, "Skip certificates already in the CSV (add to it)")
-                    .on_hover_text("On: new results are added to the existing CSV and files already in it aren't scanned again.\nOff: the CSV is replaced.");
-                if self.mode == Mode::Custom { ui.horizontal_wrapped(|ui| {
-                    ui.label("Field rules:");
-                    match &self.fields_path {
-                        Some(p) => {
-                            ui.label(p.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(p.display().to_string());
-                        }
-                        None => {
-                            ui.weak("built-in");
-                        }
-                    }
-                    if ui.small_button("Choose…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("TOML", &["toml"]).pick_file() {
-                            self.fields_path = Some(p);
-                        }
-                    }
-                    if self.fields_path.is_some() && ui.small_button("Use built-in").clicked() {
-                        self.fields_path = None;
-                    }
-                }); }
 
                 ui.add_space(12.0);
-                ui.strong("3. Save CSV to");
-                ui.horizontal(|ui| {
-                    let txt = self.output.clone().or_else(|| self.default_output()).map(|p| p.display().to_string()).unwrap_or_else(|| "(certificates.csv in the first folder)".into());
-                    ui.label(txt);
+                ui.separator();
+                ui.add_space(4.0);
+                let can_start = !self.s.inputs.is_empty() && self.engine_status.is_ok() && !self.running();
+                ui.horizontal_wrapped(|ui| {
+                    let label = if self.s.watch && self.has_folder() { "▶  Scan and watch" } else { "▶  Scan certificates" };
+                    let start = egui::Button::new(RichText::new(label).size(15.0).strong().color(Color32::WHITE))
+                        .fill(pal.accent)
+                        .min_size(egui::vec2(170.0, 34.0));
+                    if ui.add_enabled(can_start, start).on_hover_text("F5").clicked() {
+                        self.start();
+                    }
+                    if self.running() {
+                        let stop = if self.s.watch { "■ Stop watching" } else { "■ Stop" };
+                        if ui.button(stop).on_hover_text("Esc").clicked() {
+                            self.stop();
+                        }
+                    }
                 });
-                if ui.button("Choose…").clicked() {
-                    if let Some(p) = self.ask_output() {
-                        self.output = Some(p);
-                    }
-                }
-            });
-
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(6.0);
-            let can_start = !self.inputs.is_empty() && self.engine_status.is_ok() && !self.running();
-            ui.horizontal(|ui| {
-                let label = if self.watch && self.inputs.iter().any(|p| p.is_dir()) { "▶  Scan and watch" } else { "▶  Scan certificates" };
-                let start = egui::Button::new(egui::RichText::new(label).size(16.0))
-                    .min_size(egui::vec2(180.0, 34.0));
-                if ui.add_enabled(can_start, start).clicked() {
-                    self.start();
-                }
-                if let Some(job) = &self.job {
-                    let stop = if self.watch { "■ Stop watching" } else { "■ Stop" };
-                    if ui.button(stop).clicked() {
-                        job.cancel.store(true, Ordering::Relaxed);
-                    }
-                }
+                ui.weak("Settings are remembered for next time.");
             });
         });
+    }
 
+    fn bottom_bar(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         egui::Panel::bottom("bottom").show(ui, |ui| {
             ui.add_space(6.0);
             if self.running() || self.total > 0 {
                 let frac = if self.total == 0 { 0.0 } else { self.done as f32 / self.total as f32 };
-                ui.add(egui::ProgressBar::new(frac).text(format!("{} / {}", self.done, self.total)).animate(self.running() && self.done < self.total));
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(format!("{} / {}", self.done, self.total))
+                        .fill(pal.accent)
+                        .animate(self.running() && self.done < self.total),
+                );
                 if self.done > 0 {
                     let mut parts = Vec::new();
                     if let Some(last) = self.last_secs {
@@ -852,7 +975,7 @@ impl eframe::App for App {
                     }
                     parts.push(format!("Average read time: {}", fmt_duration(Duration::from_secs_f64(self.ocr_secs_total / self.done as f64))));
                     if let Some(r) = timing::rate(self.done, self.total, self.busy) {
-                        let at_once = self.workers.unwrap_or_else(auto_workers);
+                        let at_once = self.workers();
                         let note = if at_once > 1 { format!(" ({at_once} at once)") } else { String::new() };
                         parts.push(format!("{:.0} certificates per hour{note}", r.per_hour));
                         if let Some(left) = r.remaining.filter(|_| self.running()) {
@@ -860,16 +983,19 @@ impl eframe::App for App {
                         }
                     }
                     if let Some(t) = self.run_started {
-                        parts.push(format!("Elapsed: {}", fmt_duration(t.elapsed())));
+                        let end = self.run_ended.unwrap_or_else(Instant::now);
+                        parts.push(format!("Elapsed: {}", fmt_duration(end - t)));
                     }
-                    ui.label(egui::RichText::new(parts.join("  ·  ")).weak());
+                    ui.label(RichText::new(parts.join("  ·  ")).weak());
                 }
+            } else {
+                ui.weak("Ready.   F5 scan  ·  Esc stop or close  ·  / search  ·  ↑ ↓ move between certificates in review");
             }
             if let Some(folders) = self.watching {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     let f = if folders == 1 { "folder" } else { "folders" };
-                    ui.colored_label(egui::Color32::from_rgb(60, 140, 220), format!("Watching {folders} {f} for new scans…"));
+                    ui.label(RichText::new(format!("Watching {folders} {f} for new scans…")).color(pal.accent));
                     if let Some(n) = &self.last_added {
                         ui.weak(format!("Last added: {n}"));
                     }
@@ -890,86 +1016,491 @@ impl eframe::App for App {
                             if ui.button("Open CSV").clicked() {
                                 open_path(&out);
                             }
+                            let log = timing::log_path_for(&out);
+                            if log.is_file() && ui.button("Open log").clicked() {
+                                open_path(&log);
+                            }
                         });
                     }
                 }
             });
             ui.add_space(6.0);
         });
+    }
 
+    fn main_area(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
         egui::CentralPanel::default().show(ui, |ui| {
+            // Alerts for flagged certificates
+            let mut open = None;
+            let mut dismiss = None;
+            for (i, t) in self.toasts.iter().enumerate() {
+                let (fg, bg, title) = match t.kind {
+                    Kind::Err => (pal.bad, pal.bad_bg, "Could not read"),
+                    Kind::Dup => (pal.accent, pal.accent_bg, "Duplicate"),
+                    _ => (pal.warn, pal.warn_bg, "Needs checking"),
+                };
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(egui::Stroke::new(1.0, fg))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).strong().color(fg));
+                            ui.label(&t.text);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("✕").clicked() {
+                                    dismiss = Some(i);
+                                }
+                                if ui.button("Review").clicked() {
+                                    open = Some(t.file.clone());
+                                }
+                            });
+                        });
+                    });
+            }
+            if let Some(i) = dismiss {
+                self.toasts.remove(i);
+            }
+            if let Some(f) = open {
+                self.open_review(ctx, &f);
+            }
+
             if self.header.is_empty() {
                 ui.centered_and_justified(|ui| {
-                    ui.weak("Add certificates on the left, then press Scan.\nResults appear here and are saved to the CSV as they're read.");
+                    ui.weak("Add a folder on the left, then press Scan (F5).\nEach certificate appears here as it's read.");
                 });
                 return;
             }
-            let ok_rows = self.rows.iter().filter(|r| r.iter().any(|c| c == "ok")).count();
-            let earlier = if self.earlier_rows > 0 { format!(" ({} from earlier runs)", self.earlier_rows) } else { String::new() };
-            ui.label(format!("{} rows{earlier} — {} complete, {} need checking", self.rows.len(), ok_rows, self.rows.len() - ok_rows));
-            ui.add_space(4.0);
 
-            // Show every column except the (long) raw text
-            let status_idx = self.header.iter().position(|h| h == "status");
-            // file, status, then the extracted fields (raw text is too long to show)
-            // Most useful columns first; the CSV keeps its own order
-            let first = ["file", "status", "candidate_name", "subject", "level", "grade", "subjects_found", "passes"];
-            let mut cols: Vec<usize> = first.iter().filter_map(|n| self.header.iter().position(|h| h == n)).collect();
-            let rest: Vec<usize> = (0..self.header.len()).filter(|i| !cols.contains(i) && self.header[*i] != "raw_text").collect();
-            cols.extend(rest);
-            egui::ScrollArea::horizontal().show(ui, |ui| {
-                let mut tb = TableBuilder::new(ui).striped(true).resizable(true).stick_to_bottom(true);
-                for (n, _) in cols.iter().enumerate() {
-                    tb = tb.column(Column::initial(150.0).at_least(60.0).clip(true));
-                    if n == 0 {
-                        tb = tb.column(Column::initial(64.0).at_least(48.0)); // processing time
+            // Filters + search
+            ui.horizontal_wrapped(|ui| {
+                for (f, label) in [
+                    (Filter::All, "All"),
+                    (Filter::Check, "Needs checking"),
+                    (Filter::Dup, "Duplicates"),
+                    (Filter::Err, "Errors"),
+                    (Filter::Checked, "Checked"),
+                ] {
+                    let n = self.entries.iter().filter(|e| self.in_filter(e, f)).count();
+                    if ui.selectable_label(self.filter == f, format!("{label}  {n}")).clicked() {
+                        self.filter = f;
                     }
                 }
-                tb.header(22.0, |mut h| {
-                    for (n, &i) in cols.iter().enumerate() {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("Search name, serial or registration no.   /")
+                        .desired_width(f32::INFINITY),
+                );
+                if self.focus_search {
+                    resp.request_focus();
+                    self.focus_search = false;
+                }
+            });
+            ui.add_space(4.0);
+
+            // One row per certificate; ▸ shows its subjects
+            let per_subject = self.col("subject").is_some();
+            let vis = self.visible();
+            let mut lines = Vec::new();
+            for &i in &vis {
+                lines.push(Line::Cert(i));
+                let e = &self.entries[i];
+                if self.expanded.contains(&e.file) {
+                    let n = if per_subject {
+                        e.rows.len()
+                    } else {
+                        self.cell(e, "subjects").split('|').filter(|s| !s.trim().is_empty()).count()
+                    };
+                    lines.extend((0..n).map(|k| Line::Sub(i, k)));
+                }
+            }
+            if lines.is_empty() {
+                ui.weak("Nothing matches this filter or search.");
+                return;
+            }
+
+            let cxc_cols = self.col("exam").is_some();
+            let extra: Vec<usize> = if cxc_cols {
+                Vec::new()
+            } else {
+                (0..self.header.len())
+                    .filter(|&i| !["file", "batch", "status", "raw_text"].contains(&self.header[i].as_str()))
+                    .collect()
+            };
+            let mut heads: Vec<String> = vec![String::new(), "file".into(), "time".into(), "status".into()];
+            if cxc_cols {
+                heads.extend(["candidate name", "exam", "subjects", "passes", "sitting", "batch", "certificate serial"].map(String::from));
+            } else {
+                heads.extend(extra.iter().map(|&i| self.header[i].replace('_', " ")));
+                heads.push("batch".into());
+            }
+            let selected = self.review.as_ref().map(|r| r.file.clone());
+            let follow = self.running() && self.filter == Filter::All && self.search.is_empty();
+            let mut actions: Vec<Action> = Vec::new();
+
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                let mut tb = TableBuilder::new(ui).striped(true).resizable(true).sense(egui::Sense::click()).stick_to_bottom(follow);
+                tb = tb
+                    .column(Column::exact(24.0))
+                    .column(Column::initial(150.0).at_least(80.0).clip(true))
+                    .column(Column::initial(56.0))
+                    .column(Column::initial(220.0).at_least(80.0).clip(true));
+                for _ in 4..heads.len() {
+                    tb = tb.column(Column::initial(130.0).at_least(50.0).clip(true));
+                }
+                tb.header(24.0, |mut h| {
+                    for t in &heads {
                         h.col(|ui| {
-                            ui.strong(self.header[i].replace('_', " "));
+                            ui.strong(t.as_str());
                         });
-                        if n == 0 {
-                            h.col(|ui| {
-                                ui.strong("time").on_hover_text("Seconds taken to read this certificate (this session only)");
-                            });
-                        }
                     }
                 })
                 .body(|body| {
-                    body.rows(20.0, self.rows.len(), |mut row| {
-                        let idx = row.index();
-                        let r = &self.rows[idx];
-                        // Time shown once per certificate: on its first row
-                        let file = r.first().cloned().unwrap_or_default();
-                        let first_of_file = idx == 0 || self.rows[idx - 1].first() != Some(&file);
-                        let secs = self.file_secs.get(&file).copied().filter(|_| first_of_file);
-                        for (n, &i) in cols.iter().enumerate() {
-                            let v = r.get(i).cloned().unwrap_or_default();
+                    body.rows(22.0, lines.len(), |mut row| match lines[row.index()] {
+                        Line::Cert(i) => {
+                            let e = &self.entries[i];
+                            let st = self.status(e);
+                            let k = kind_of(st);
+                            let is_sel = selected.as_deref() == Some(e.file.as_str());
+                            row.set_selected(is_sel);
                             row.col(|ui| {
-                                let shown = if i == 0 {
-                                    Path::new(&v).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or(v.clone())
-                                } else {
-                                    v.clone()
-                                };
-                                if Some(i) == status_idx && v != "ok" {
-                                    ui.colored_label(egui::Color32::from_rgb(200, 120, 30), shown).on_hover_text(v);
-                                } else {
-                                    ui.label(shown).on_hover_text(v);
+                                let open = self.expanded.contains(&e.file);
+                                if ui.add(egui::Button::new(if open { "▾" } else { "▸" }).frame(false)).on_hover_text("Show subjects").clicked() {
+                                    actions.push(Action::Toggle(e.file.clone()));
                                 }
                             });
-                            if n == 0 {
-                                row.col(|ui| {
-                                    if let Some(t) = secs {
-                                        ui.label(format!("{t:.1} s"));
+                            row.col(|ui| {
+                                ui.label(file_name(&e.file)).on_hover_text(&e.file);
+                            });
+                            row.col(|ui| {
+                                if let Some(s) = e.secs {
+                                    ui.label(format!("{s:.1} s"));
+                                }
+                            });
+                            row.col(|ui| {
+                                // On the blue selected row, plain (white) text reads better than the status colour.
+                                let t = if is_sel { RichText::new(st).color(Color32::WHITE) } else { RichText::new(st).color(pal.of(k)) };
+                                ui.label(t).on_hover_text(st);
+                            });
+                            if cxc_cols {
+                                let found = {
+                                    let f = self.cell(e, "subjects_found");
+                                    if f.is_empty() {
+                                        let sc = self.col("subject");
+                                        e.rows.iter().filter(|r| sc.and_then(|c| r.get(c)).is_some_and(|s| !s.is_empty())).count().to_string()
+                                    } else {
+                                        f.to_string()
                                     }
+                                };
+                                let exp = self.cell(e, "subjects_expected");
+                                let passes = if self.col("passes").is_some() {
+                                    self.cell(e, "passes").to_string()
+                                } else {
+                                    let max = if self.cell(e, "exam") == "CAPE" { 5 } else { 3 };
+                                    let gi = self.col("grade_num");
+                                    e.rows
+                                        .iter()
+                                        .filter(|r| gi.and_then(|c| r.get(c)).and_then(|g| g.parse::<u8>().ok()).is_some_and(|g| g <= max))
+                                        .count()
+                                        .to_string()
+                                };
+                                let name = self.cell(e, "candidate_name");
+                                for v in [
+                                    if name.is_empty() { "—".to_string() } else { name.to_string() },
+                                    self.cell(e, "exam").to_string(),
+                                    if exp.is_empty() { found } else { format!("{found} of {exp}") },
+                                    if k == Kind::Err { String::new() } else { passes },
+                                    self.cell(e, "sitting").to_string(),
+                                    self.cell(e, "batch").to_string(),
+                                    self.cell(e, "certificate_serial").to_string(),
+                                ] {
+                                    row.col(|ui| {
+                                        ui.label(&v).on_hover_text(&v);
+                                    });
+                                }
+                            } else {
+                                for &c in &extra {
+                                    let v = e.rows.first().and_then(|r| r.get(c)).cloned().unwrap_or_default();
+                                    row.col(|ui| {
+                                        ui.label(&v).on_hover_text(&v);
+                                    });
+                                }
+                                let b = self.cell(e, "batch").to_string();
+                                row.col(|ui| {
+                                    ui.label(b);
                                 });
+                            }
+                            if row.response().clicked() {
+                                actions.push(Action::Open(e.file.clone()));
+                            }
+                        }
+                        Line::Sub(i, k) => {
+                            let e = &self.entries[i];
+                            let (subj, level, grade, profile) = if per_subject {
+                                let r = &e.rows[k];
+                                let g = |n: &str| self.col(n).and_then(|c| r.get(c)).cloned().unwrap_or_default();
+                                (g("subject"), g("level"), g("grade"), g("profile"))
+                            } else {
+                                let part = self.cell(e, "subjects").split('|').map(str::trim).filter(|s| !s.is_empty()).nth(k).unwrap_or("").to_string();
+                                (part, String::new(), String::new(), String::new())
+                            };
+                            for _ in 0..4 {
+                                row.col(|_| {});
+                            }
+                            row.col(|ui| {
+                                ui.weak(&subj);
+                            });
+                            row.col(|ui| {
+                                ui.weak(&level);
+                            });
+                            row.col(|ui| {
+                                if grade.is_empty() && per_subject {
+                                    ui.colored_label(pal.warn, "unreadable");
+                                } else {
+                                    ui.weak(&grade);
+                                }
+                            });
+                            row.col(|ui| {
+                                ui.weak(&profile).on_hover_text(&profile);
+                            });
+                            for _ in 8..heads.len() {
+                                row.col(|_| {});
                             }
                         }
                     });
                 });
             });
+            for a in actions {
+                match a {
+                    Action::Toggle(f) => {
+                        if !self.expanded.remove(&f) {
+                            self.expanded.insert(f);
+                        }
+                    }
+                    Action::Open(f) => self.open_review(ctx, &f),
+                }
+            }
         });
+    }
+
+    fn review_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        let mut close = false;
+        let mut step = 0isize;
+        let mut check = false;
+        let mut next = false;
+        let mut changed = false;
+        let header = self.header.clone();
+        let col = |n: &str| header.iter().position(|h| h == n);
+        let per_subject = col("subject").is_some();
+        let cxc_cols = col("exam").is_some();
+
+        egui::Panel::right("review").resizable(true).default_size(620.0).min_size(380.0).show(ui, |ui| {
+            let Some(r) = self.review.as_mut() else { return };
+            let st = col("status").and_then(|i| r.draft.first().and_then(|x| x.get(i))).cloned().unwrap_or_default();
+            let k = kind_of(&st);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.strong(file_name(&r.file));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close  Esc").clicked() {
+                        close = true;
+                    }
+                    if ui.button("▶").on_hover_text("Next (↓)").clicked() {
+                        step = 1;
+                    }
+                    if ui.button("◀").on_hover_text("Previous (↑)").clicked() {
+                        step = -1;
+                    }
+                });
+            });
+            ui.label(RichText::new(&st).color(pal.of(k)));
+            ui.separator();
+
+            egui::Panel::bottom("review-actions").show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.weak("Corrections go into the CSV when you mark it checked.");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let b = egui::Button::new(RichText::new("Mark checked").strong().color(Color32::WHITE)).fill(pal.accent);
+                        if ui.add(b).clicked() {
+                            check = true;
+                        }
+                        if ui.button("Next to check").clicked() {
+                            next = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            });
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                // The scan itself
+                match &r.image_uri {
+                    Some(uri) => {
+                        let w = ui.available_width();
+                        ui.add(egui::Image::new(uri.as_str()).max_width(w).max_height(340.0).maintain_aspect_ratio(true).corner_radius(4.0));
+                    }
+                    None => {
+                        ui.weak("No preview for this file type: use Open the scan.");
+                    }
+                }
+                if ui.small_button("Open the scan").clicked() {
+                    open_path(Path::new(&r.file));
+                }
+                ui.add_space(6.0);
+
+                let why = match k {
+                    Kind::Ok if is_checked(&st) => "Checked and saved.".to_string(),
+                    Kind::Ok => "Everything was read cleanly.".to_string(),
+                    Kind::Dup => format!("{st}. Set the paper aside; nothing needs correcting."),
+                    Kind::Err => "The scan could not be read. Rescan the paper, or type the details from it here.".to_string(),
+                    Kind::Flag => format!("Check against the scan: {st}."),
+                };
+                let bg = match k {
+                    Kind::Ok | Kind::Dup => pal.accent_bg,
+                    Kind::Err => pal.bad_bg,
+                    Kind::Flag => pal.warn_bg,
+                };
+                egui::Frame::new().fill(bg).corner_radius(6.0).inner_margin(8).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(why);
+                });
+                ui.add_space(6.0);
+
+                // Certificate details: an edit changes every row of the certificate
+                let fields: Vec<(String, String)> = if cxc_cols {
+                    [
+                        ("exam", "Exam"),
+                        ("candidate_name", "Candidate name"),
+                        ("ucn", "UCN"),
+                        ("candidate_code", "Candidate code"),
+                        ("date_of_birth", "Date of birth"),
+                        ("registration_number", "Registration no."),
+                        ("sitting", "Sitting"),
+                        ("exam_year", "Exam year"),
+                        ("certificate_serial", "Serial"),
+                        ("subjects_expected", "Subjects on certificate"),
+                    ]
+                    .iter()
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
+                    .collect()
+                } else {
+                    header
+                        .iter()
+                        .filter(|h| !["file", "batch", "status", "raw_text"].contains(&h.as_str()))
+                        .map(|h| (h.clone(), h.replace('_', " ")))
+                        .collect()
+                };
+                egui::Grid::new("fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    for (name, label) in &fields {
+                        let Some(c) = col(name) else { continue };
+                        let mut v = r.draft.first().and_then(|x| x.get(c)).cloned().unwrap_or_default();
+                        ui.label(label.as_str());
+                        let mut te = egui::TextEdit::singleline(&mut v).desired_width(f32::INFINITY);
+                        if name == "date_of_birth" {
+                            te = te.hint_text("YYYY-MM-DD");
+                        }
+                        if ui.add(te).changed() {
+                            for row in r.draft.iter_mut() {
+                                if let Some(x) = row.get_mut(c) {
+                                    *x = v.clone();
+                                }
+                            }
+                            changed = true;
+                        }
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(8.0);
+
+                if per_subject {
+                    ui.strong("Subjects");
+                    let (cs, cl, cg, cn) = (col("subject"), col("level"), col("grade"), col("grade_num"));
+                    let mut remove = None;
+                    egui::Grid::new("subs").num_columns(4).striped(true).spacing([6.0, 4.0]).show(ui, |ui| {
+                        ui.weak("Subject");
+                        ui.weak("Level");
+                        ui.weak("Grade");
+                        ui.label("");
+                        ui.end_row();
+                        for (ri, row) in r.draft.iter_mut().enumerate() {
+                            if let Some(c) = cs {
+                                if ui.add_sized([220.0, 22.0], egui::TextEdit::singleline(&mut row[c]).hint_text("subject")).changed() {
+                                    changed = true;
+                                }
+                            }
+                            if let Some(c) = cl {
+                                if ui.add_sized([90.0, 22.0], egui::TextEdit::singleline(&mut row[c])).changed() {
+                                    changed = true;
+                                }
+                            }
+                            if let Some(c) = cg {
+                                let cur = GRADES.iter().position(|g| *g == row[c]).unwrap_or(0);
+                                let mut pick = cur;
+                                egui::ComboBox::from_id_salt(("grade", ri))
+                                    .width(90.0)
+                                    .selected_text(RichText::new(GRADES[cur]).color(if cur == 0 { pal.warn } else { ui.visuals().text_color() }))
+                                    .show_ui(ui, |ui| {
+                                        for (n, g) in GRADES.iter().enumerate() {
+                                            ui.selectable_value(&mut pick, n, *g);
+                                        }
+                                    });
+                                if pick != cur {
+                                    row[c] = if pick == 0 { String::new() } else { GRADES[pick].to_string() };
+                                    if let Some(n) = cn {
+                                        row[n] = if pick == 0 { String::new() } else { pick.to_string() };
+                                    }
+                                    changed = true;
+                                }
+                            }
+                            if ui.small_button("✕").on_hover_text("Remove this subject").clicked() {
+                                remove = Some(ri);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    if let Some(ri) = remove.filter(|_| r.draft.len() > 1) {
+                        r.draft.remove(ri);
+                        changed = true;
+                    }
+                    if ui.button("+ Add a missing subject").clicked() {
+                        if let Some(mut nr) = r.draft.first().cloned() {
+                            for c in [cs, cg, cn, col("profile")].into_iter().flatten() {
+                                nr[c].clear();
+                            }
+                            r.draft.push(nr);
+                            changed = true;
+                        }
+                    }
+                } else if let Some(c) = col("subjects") {
+                    ui.strong("Subjects");
+                    ui.weak("One per line, e.g. BIOLOGY (GENERAL) 3");
+                    let mut v = r.draft[0][c].replace(" | ", "\n");
+                    if ui.add(egui::TextEdit::multiline(&mut v).desired_width(f32::INFINITY).desired_rows(6)).changed() {
+                        r.draft[0][c] = v.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+                        changed = true;
+                    }
+                }
+            });
+        });
+
+        if changed {
+            self.recheck_draft();
+        }
+        if close {
+            if let Some(uri) = self.review.take().and_then(|r| r.image_uri) {
+                ctx.forget_image(&uri);
+            }
+        } else if step != 0 {
+            self.step_review(ctx, step);
+        } else if next {
+            let cur = self.review.as_ref().map(|r| r.file.clone());
+            self.next_to_check(ctx, cur.as_deref());
+        } else if check {
+            self.mark_checked(ctx);
+        }
     }
 }
