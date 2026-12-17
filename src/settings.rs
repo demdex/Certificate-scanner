@@ -28,6 +28,10 @@ pub struct Settings {
     pub fields_path: Option<PathBuf>,
     pub today_date: String,
     pub today_count: u64,
+    /// Scan viewer zoom and position, kept between certificates and launches
+    pub scan_view: crate::viewer::View,
+    /// Scan shown in its own window instead of beside the fields
+    pub scan_popped: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +54,8 @@ impl Default for Settings {
             fields_path: None,
             today_date: String::new(),
             today_count: 0,
+            scan_view: Default::default(),
+            scan_popped: false,
         }
     }
 }

@@ -44,6 +44,16 @@ try {
     Write-Host "OCR output:"; Write-Host $text
     if ($LASTEXITCODE -ne 0) { throw "lit.exe failed (exit $LASTEXITCODE)" }
     if ($text -notmatch "BIOLOGY" -or $text -notmatch "CHEMISTRY") { throw "OCR output didn't contain the test words" }
+    # The review screen draws PDFs with the engine's page renderer
+    $pdf  = Join-Path $root "tests\fixtures\preview_test.pdf"
+    $shot = Join-Path $env:RUNNER_TEMP "preview"
+    & (Join-Path $engine "lit.exe") screenshot $pdf -o $shot --dpi 200 -q
+    if ($LASTEXITCODE -ne 0) { throw "lit.exe screenshot failed (exit $LASTEXITCODE)" }
+    foreach ($n in 1, 2) {
+        $png = Join-Path $shot "page_$n.png"
+        if (-not (Test-Path $png) -or (Get-Item $png).Length -lt 2000) { throw "PDF preview page $n wasn't drawn" }
+    }
+    Write-Host "PDF preview: 2 pages drawn."
     Write-Host "Smoke test passed." -ForegroundColor Green
 }
 finally {

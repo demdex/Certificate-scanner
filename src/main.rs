@@ -6,6 +6,7 @@ mod cxc;
 mod job;
 mod settings;
 mod timing;
+mod viewer;
 
 use crate::core::{Engine, app_dir, compile_rules};
 use crate::job::{Cmd, JobSettings, Mode, Msg, replace_file_rows, run_job};
@@ -175,7 +176,7 @@ struct Review {
     draft: Vec<Vec<String>>,
     /// Status before any edits, to keep "duplicate of …"
     original_status: String,
-    image_uri: Option<String>,
+    scan: viewer::Scan,
 }
 
 struct Toast {
@@ -224,6 +225,8 @@ struct App {
     expanded: HashSet<String>,
     review: Option<Review>,
     toasts: Vec<Toast>,
+    /// Live scan-viewer zoom/position (copied into settings when idle)
+    view: viewer::View,
 }
 
 impl App {
@@ -243,6 +246,7 @@ impl App {
                 s.inputs.push(p);
             }
         }
+        let s_view = s.scan_view;
         App {
             engine,
             engine_status,
@@ -272,6 +276,7 @@ impl App {
             expanded: HashSet::new(),
             review: None,
             toasts: Vec::new(),
+            view: s_view,
         }
     }
 
@@ -538,20 +543,14 @@ impl App {
             .collect()
     }
 
-    fn open_review(&mut self, ctx: &egui::Context, file: &str) {
-        if let Some(uri) = self.review.as_ref().and_then(|r| r.image_uri.clone()) {
-            ctx.forget_image(&uri);
-        }
+    fn open_review(&mut self, _ctx: &egui::Context, file: &str) {
         let Some(&i) = self.index.get(file) else { return };
         let e = &self.entries[i];
-        let path = Path::new(&e.file);
-        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
-        let image_uri = (ext != "pdf" && path.is_file()).then(|| format!("file://{}", e.file.replace('\\', "/")));
         self.review = Some(Review {
             file: e.file.clone(),
             draft: e.rows.clone(),
             original_status: self.status(e).to_string(),
-            image_uri,
+            scan: viewer::Scan::load(&e.file, &self.engine),
         });
     }
 
@@ -644,9 +643,6 @@ impl App {
                 Err(e) => self.summary = Some(format!("Couldn't save the correction ({e:#}). Is the CSV open in Excel?")),
             }
         }
-        if let Some(uri) = &r.image_uri {
-            ctx.forget_image(uri);
-        }
         self.next_to_check(ctx, Some(&r.file));
     }
 }
@@ -716,12 +712,8 @@ impl eframe::App for App {
         if f5 {
             self.start();
         }
-        if esc {
-            if let Some(uri) = self.review.take().and_then(|r| r.image_uri) {
-                ctx.forget_image(&uri);
-            } else {
-                self.stop();
-            }
+        if esc && self.review.take().is_none() {
+            self.stop();
         }
         if (slash && !typing) || ctrl_f {
             self.focus_search = true;
@@ -730,13 +722,25 @@ impl eframe::App for App {
             self.step_review(&ctx, if up { -1 } else { 1 });
         }
 
+        // Reviewing: the scan takes the main area with the fields beside it, unless
+        // the scan is popped out into its own window (then the list stays visible).
+        let docked = self.review.is_some() && !self.s.scan_popped;
         self.top_bar(ui, &pal);
-        self.side_panel(ui, &pal);
+        if !docked {
+            self.side_panel(ui, &pal);
+        }
         self.bottom_bar(ui, &pal);
         if self.review.is_some() {
             self.review_panel(ui, &ctx, &pal);
         }
-        self.main_area(ui, &ctx, &pal);
+        if docked {
+            egui::CentralPanel::default().show(ui, |ui| self.scan_view(ui, false));
+        } else {
+            self.main_area(ui, &ctx, &pal);
+            if self.review.is_some() {
+                self.scan_window(&ctx);
+            }
+        }
 
         if self.s != self.saved {
             self.s.save();
@@ -1304,7 +1308,7 @@ impl App {
         let per_subject = col("subject").is_some();
         let cxc_cols = col("exam").is_some();
 
-        egui::Panel::right("review").resizable(true).default_size(620.0).min_size(380.0).show(ui, |ui| {
+        egui::Panel::right("review").resizable(true).default_size(520.0).min_size(380.0).show(ui, |ui| {
             let Some(r) = self.review.as_mut() else { return };
             let st = col("status").and_then(|i| r.draft.first().and_then(|x| x.get(i))).cloned().unwrap_or_default();
             let k = kind_of(&st);
@@ -1323,13 +1327,12 @@ impl App {
                     }
                 });
             });
-            ui.label(RichText::new(&st).color(pal.of(k)));
             ui.separator();
 
             egui::Panel::bottom("review-actions").show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.weak("Corrections go into the CSV when you mark it checked.");
+                    ui.weak("Saved to the CSV when marked checked.");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let b = egui::Button::new(RichText::new("Mark checked").strong().color(Color32::WHITE)).fill(pal.accent);
                         if ui.add(b).clicked() {
@@ -1344,21 +1347,6 @@ impl App {
             });
 
             egui::ScrollArea::vertical().show(ui, |ui| {
-                // The scan itself
-                match &r.image_uri {
-                    Some(uri) => {
-                        let w = ui.available_width();
-                        ui.add(egui::Image::new(uri.as_str()).max_width(w).max_height(340.0).maintain_aspect_ratio(true).corner_radius(4.0));
-                    }
-                    None => {
-                        ui.weak("No preview for this file type: use Open the scan.");
-                    }
-                }
-                if ui.small_button("Open the scan").clicked() {
-                    open_path(Path::new(&r.file));
-                }
-                ui.add_space(6.0);
-
                 let why = match k {
                     Kind::Ok if is_checked(&st) => "Checked and saved.".to_string(),
                     Kind::Ok => "Everything was read cleanly.".to_string(),
@@ -1498,9 +1486,7 @@ impl App {
             self.recheck_draft();
         }
         if close {
-            if let Some(uri) = self.review.take().and_then(|r| r.image_uri) {
-                ctx.forget_image(&uri);
-            }
+            self.review = None;
         } else if step != 0 {
             self.step_review(ctx, step);
         } else if next {
@@ -1509,5 +1495,34 @@ impl App {
         } else if check {
             self.mark_checked(ctx);
         }
+    }
+
+    /// The scan viewer, beside the fields or in its own window.
+    fn scan_view(&mut self, ui: &mut egui::Ui, popped: bool) {
+        let Some(r) = self.review.as_mut() else { return };
+        let asked = r.scan.show(ui, &mut self.view, popped);
+        // Remember the view once the mouse is let go, not on every frame of a drag
+        if !ui.input(|i| i.pointer.any_down()) && self.s.scan_view != self.view {
+            self.s.scan_view = self.view;
+        }
+        if asked.open_outside {
+            open_path(Path::new(&r.file));
+        }
+        if asked.pop {
+            self.s.scan_popped = !self.s.scan_popped;
+        }
+    }
+
+    /// The popped-out scan window. Closing it puts the scan back beside the fields.
+    fn scan_window(&mut self, ctx: &egui::Context) {
+        let title = self.review.as_ref().map(|r| format!("Scan · {}", file_name(&r.file))).unwrap_or_default();
+        let id = egui::ViewportId::from_hash_of("scan-window");
+        let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([900.0, 1100.0]);
+        ctx.show_viewport_immediate(id, builder, |ui, _class| {
+            egui::CentralPanel::default().show(ui, |ui| self.scan_view(ui, true));
+            if ui.input(|i| i.viewport().close_requested()) {
+                self.s.scan_popped = false;
+            }
+        });
     }
 }

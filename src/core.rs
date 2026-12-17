@@ -189,6 +189,37 @@ impl Engine {
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
+
+    /// Draw the pages of a PDF as PNG images in `out_dir` (page_1.png, page_2.png, …),
+    /// using the engine's own PDF renderer. Returns the images in page order.
+    pub fn render_pages(&self, file: &Path, out_dir: &Path, dpi: u32) -> Result<Vec<PathBuf>> {
+        std::fs::create_dir_all(out_dir).context("making the preview folder")?;
+        let out = self
+            .command()
+            .arg("screenshot")
+            .arg(file)
+            .arg("-o")
+            .arg(out_dir)
+            .args(["--dpi", &dpi.to_string(), "-q"])
+            .output()
+            .context("running the page renderer")?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let mut pages: Vec<(u32, PathBuf)> = std::fs::read_dir(out_dir)?
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let n = p.file_stem()?.to_str()?.strip_prefix("page_")?.parse().ok()?;
+                Some((n, p))
+            })
+            .collect();
+        pages.sort();
+        if pages.is_empty() {
+            bail!("the PDF has no pages to show");
+        }
+        Ok(pages.into_iter().map(|(_, p)| p).collect())
+    }
 }
 
 /// Find a bundled ONNX Runtime library anywhere under the engine folder.

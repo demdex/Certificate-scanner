@@ -81,7 +81,15 @@ The **status** column shows `ok`, `missing: <fields>` or `error: …`. Sort or f
 - **Filters:** *All*, *Needs checking*, *Duplicates*, *Errors* and *Checked*, each with a count.
 - **Search:** the box above the table searches by name, serial or registration number. Press `/` or Ctrl+F to jump to it.
 - **Alerts:** a flagged certificate also pops up at the top with a **Review** button.
-- **Review panel:** click any row to open it on the right, with the scan and a note on what to check. Fix the fields or grades there, add a missing subject or remove a wrong one.
+- **Review screen:** click any row to review it. The scan fills the left of the window and the fields sit on the right, so you can read the paper and type beside it. A note says what to check. Fix the fields or grades, add a missing subject or remove a wrong one. **Close** (or Esc) brings the list back.
+- **Looking at the scan:**
+  - Scroll to zoom in or out where the mouse is, and drag to move around.
+  - Double-click to zoom into a spot; double-click again for the whole page.
+  - Use *Fit page*, *Fit width*, − and + to set the zoom, and *Rotate* to turn a sideways photo.
+  - The zoom and position stay the same from one certificate to the next, so if you zoom into the subject table, the next certificate opens there too.
+  - PDFs are shown inside the app, using the OCR engine's own PDF renderer. A PDF with more than one page gets page buttons.
+- **Pop out:** *⧉ Pop out* puts the scan in its own window, for example on a second monitor, and the list comes back beside the fields. *⧉ Put back*, or closing that window, returns it. The app remembers which way you like it.
+- **Open in Windows:** opens the scan in the usual photo or PDF program.
 - **Mark checked:** saves your corrections into the CSV, in the same place as before, and sets the status to `ok (checked)`. A duplicate you've looked at becomes `duplicate of … (reviewed)`. This works while a scan is running too. The timing log records each check, including what the status was before.
 - **Next to check:** moves to the next certificate that still needs checking.
 - **Keyboard:** ↑ and ↓ move between certificates. **Esc** closes the panel. **F5** starts a scan, and Esc stops it when no panel is open.
@@ -89,7 +97,7 @@ The **status** column shows `ok`, `missing: <fields>` or `error: …`. Sort or f
 ### Themes and settings
 
 - **Theme:** the top-right menu switches between *Auto* (follows Windows), *Light* and *Dark*.
-- **Settings:** your folders and options are saved in `settings.json` beside the app and come back the next time you open it.
+- **Settings:** your folders, options and scan zoom are saved in `settings.json` beside the app and come back the next time you open it.
 - **Today counter:** the number beside *today* shows how many certificates have been read today. Failed reads aren't counted.
 
 > **Upgrading from an earlier version:** the CSV now has a **batch** column after **file**. A CSV made by an earlier version has different columns, so the app asks for a new CSV name rather than mixing the two. Use a new name (e.g. `certificates-2.csv`). You can combine the two files in Excel afterwards.
