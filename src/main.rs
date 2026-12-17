@@ -131,9 +131,16 @@ impl Palette {
 /// Short sound when a flagged certificate arrives (Windows system sounds).
 fn chime(kind: Kind) {
     #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONEXCLAMATION, MB_ICONHAND, MessageBeep};
-        MessageBeep(if kind == Kind::Err { MB_ICONHAND } else { MB_ICONEXCLAMATION });
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBeep(utype: u32) -> i32;
+        }
+        const MB_ICONHAND: u32 = 0x10; // "Critical stop" sound
+        const MB_ICONEXCLAMATION: u32 = 0x30; // "Exclamation" sound
+        unsafe {
+            MessageBeep(if kind == Kind::Err { MB_ICONHAND } else { MB_ICONEXCLAMATION });
+        }
     }
     #[cfg(not(windows))]
     let _ = kind;

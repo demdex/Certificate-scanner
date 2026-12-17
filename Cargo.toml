@@ -23,5 +23,3 @@ lto = true
 codegen-units = 1
 strip = true
 
-[target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging"] }
